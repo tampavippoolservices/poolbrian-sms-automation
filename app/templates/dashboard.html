@@ -225,7 +225,7 @@
             <td>{{ format_time(row.review_created_at) }}</td>
             <td><span class="status-badge">{{ row.match_status|replace('_', ' ') }}</span>{% if row.match_confidence %} <span class="text-muted">({{ (row.match_confidence * 100)|round|int }}%)</span>{% endif %}</td>
             <td>{{ row.campaign_id or "—" }}</td>
-            <td>{% if row.campaign_id %}<form class="table-form" method="post" action="/admin/campaigns/{{ row.campaign_id }}/confirm"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="reviewer_name" value="{{ row.reviewer_name or 'Anonymous' }}"><input type="hidden" name="google_review_id" value="{{ row.google_review_id }}"><button type="submit">Approve match</button></form>{% else %}<span class="text-muted">—</span>{% endif %}</td>
+            <td>{% if row.campaign_id %}<form class="table-form" method="post" action="/admin/campaigns/{{ row.campaign_id }}/confirm"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="google_review_id" value="{{ row.google_review_id }}"><button type="submit">Approve match</button></form>{% else %}<span class="text-muted">—</span>{% endif %}</td>
           </tr>
         {% else %}
           <tr><td class="empty-state" colspan="6">No Google reviews currently need attention.</td></tr>

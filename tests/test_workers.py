@@ -15,6 +15,9 @@ def test_process_all_continues_after_independent_step_failure(monkeypatch) -> No
     monkeypatch.setattr(workers, "recover_stale_work", lambda: {"recovered": 0})
     monkeypatch.setattr(workers, "poll_completed_services", fail_completed)
     monkeypatch.setattr(
+        workers, "sync_google_reviews_if_due", lambda _config: {"status": "disabled"}
+    )
+    monkeypatch.setattr(
         workers,
         "process_inbound_events",
         lambda _config: called.append("events") or {"processed": 1},

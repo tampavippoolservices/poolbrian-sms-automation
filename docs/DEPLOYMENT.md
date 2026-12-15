@@ -68,9 +68,11 @@ https://<host>/auth/callback
     and unsubscribe confirmation. Then set `OUTLOOK_SEND_ENABLED=true` and
     `OUTLOOK_BOUNCE_SYNC_ENABLED=true`, and verify the worker and bounce cron. Until send is enabled,
     scheduled email jobs remain queued and are not claimed.
-11. When Google approval is active, connect Google, test the connection, run one review sync, and then
-    set `GOOGLE_SYNC_ENABLED=true` and verify its cron. Until those flags are enabled, both cron jobs
-    exit successfully as disabled instead of producing incident noise.
+11. When Google approval is active, connect Google using a production OAuth client and verify
+    review-list access for the business location. Set `GOOGLE_ACCOUNT_ID`, `GOOGLE_LOCATION_ID`,
+    and `GOOGLE_SYNC_ENABLED=true` on the five-minute worker. Confirm it records a successful
+    `sync_google_reviews` heartbeat. It syncs every six hours and waits 30 minutes after a failed
+    attempt if a sync is already due. No separate review-sync cron is needed.
 
 ## 4. Smoke checklist
 

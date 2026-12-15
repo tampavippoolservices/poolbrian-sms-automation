@@ -7,8 +7,10 @@ import uuid
 from typing import Any
 
 from requests import RequestException
+from sqlalchemy import text
 
 from app.config import AppConfig
+from app.db import transaction
 from app.domain.bounces import extract_permanent_bounce
 from app.domain.contact import InvalidContact, normalize_email, normalize_us_phone
 from app.domain.jobs import provider_status_rank, retry_delay
@@ -22,7 +24,7 @@ from app.repositories.events import (
     fail_inbound_event,
     recover_stale_events,
 )
-from app.repositories.google_reviews import import_google_review
+from app.repositories.google_reviews import expire_google_review_cache, import_google_review
 from app.repositories.heartbeats import heartbeat_failed, heartbeat_started, heartbeat_succeeded
 from app.repositories.jobs import (
     cancel_message_job,
@@ -454,12 +456,18 @@ def process_website_lead_event(config: AppConfig, *, event_id: str) -> dict[str,
 def sync_google_reviews(config: AppConfig) -> dict[str, int | str]:
     name = "sync_google_reviews"
     heartbeat_started(name)
+    try:
+        expired = expire_google_review_cache()
+    except Exception as exc:
+        heartbeat_failed(name, str(exc))
+        raise
     if not config.GOOGLE_SYNC_ENABLED:
         result: dict[str, int | str] = {
             "status": "disabled",
             "imported": 0,
             "matched": 0,
             "candidates": 0,
+            "expired": expired,
         }
         heartbeat_succeeded(name, result)
         return result
@@ -474,15 +482,49 @@ def sync_google_reviews(config: AppConfig) -> dict[str, int | str]:
         client = GoogleBusinessClient()
         for review in client.iter_reviews(account_id, location_id):
             outcome = import_google_review(review)
-            imported += 1
+            imported += int(outcome["match_status"] != "outside_cache_window")
             matched += int(outcome["match_status"] == "matched")
             candidates += int(outcome["match_status"] == "candidate")
-        result = {"imported": imported, "matched": matched, "candidates": candidates}
+        result = {
+            "imported": imported,
+            "matched": matched,
+            "candidates": candidates,
+            "expired": expired,
+        }
         heartbeat_succeeded(name, result)
         return result
     except Exception as exc:
         heartbeat_failed(name, str(exc))
         raise
+
+
+def sync_google_reviews_if_due(config: AppConfig) -> dict[str, int | str]:
+    if not config.GOOGLE_SYNC_ENABLED:
+        return {"status": "disabled"}
+    # A separate transaction holds the lock while the sync records its own heartbeat.
+    with transaction() as connection:
+        locked = connection.execute(
+            text("SELECT pg_try_advisory_xact_lock(hashtext('google-review-scheduler'))")
+        ).scalar_one()
+        if not locked:
+            return {"status": "already_running"}
+        recently_attempted = connection.execute(
+            text(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM worker_heartbeats WHERE worker_name = 'sync_google_reviews'
+                      AND (
+                        last_started_at > NOW() - INTERVAL '30 minutes'
+                        OR (last_succeeded_at > NOW() - INTERVAL '6 hours'
+                            AND COALESCE(metadata->>'status', '') <> 'disabled')
+                      )
+                )
+                """
+            )
+        ).scalar_one()
+        if recently_attempted:
+            return {"status": "not_due"}
+        return sync_google_reviews(config)
 
 
 def sync_outlook_bounces(config: AppConfig) -> dict[str, int | str]:
@@ -556,6 +598,7 @@ def process_all(config: AppConfig) -> dict[str, Any]:
         ("completed_services", lambda: poll_completed_services(config)),
         ("inbound_events", lambda: process_inbound_events(config)),
         ("messages", lambda: process_due_messages(config)),
+        ("google_reviews", lambda: sync_google_reviews_if_due(config)),
     )
     for step_name, step in steps:
         try:

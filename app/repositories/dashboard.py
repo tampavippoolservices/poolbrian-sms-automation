@@ -5,6 +5,7 @@ from typing import Any
 from sqlalchemy import text
 
 from app.db import transaction
+from app.repositories.google_reviews import GOOGLE_REVIEW_CACHE_DAYS
 
 TABLE_PAGE_SIZE = 25
 
@@ -173,10 +174,12 @@ def dashboard_snapshot(
         )
         reviews, reviews_pagination = _paginated_rows(
             connection,
-            count_sql="""
+            count_sql=f"""
                 SELECT COUNT(*)
                 FROM google_reviews
                 WHERE match_status IN ('unmatched', 'candidate')
+                  AND LEAST(imported_at, COALESCE(review_created_at, imported_at)) >
+                      NOW() - INTERVAL '{GOOGLE_REVIEW_CACHE_DAYS} days'
                   AND (
                       :search = ''
                       OR google_review_id ILIKE :pattern
@@ -186,11 +189,13 @@ def dashboard_snapshot(
                       OR COALESCE(CAST(campaign_id AS TEXT), '') ILIKE :pattern
                   )
             """,
-            rows_sql="""
+            rows_sql=f"""
                 SELECT google_review_id, reviewer_name, star_rating, review_created_at,
                        match_status, match_confidence, campaign_id
                 FROM google_reviews
                 WHERE match_status IN ('unmatched', 'candidate')
+                  AND LEAST(imported_at, COALESCE(review_created_at, imported_at)) >
+                      NOW() - INTERVAL '{GOOGLE_REVIEW_CACHE_DAYS} days'
                   AND (
                       :search = ''
                       OR google_review_id ILIKE :pattern

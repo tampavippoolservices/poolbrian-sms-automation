@@ -86,6 +86,9 @@ attention.
 - `invalid_grant`: reconnect Google.
 - missing account/location: list accounts with the dashboard test, then correct the IDs.
 - ambiguous reviewer: approve only after comparing the real Google review and customer record.
+- The worker caches new review IDs, names, ratings, and dates for up to 29 days. It does not
+  persist review bodies or raw responses. A campaign retains its confirmed status after the
+  review cache expires. Older reviews are available in Google Business Profile.
 
 ## Data and privacy
 
