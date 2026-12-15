@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import text
@@ -9,6 +8,10 @@ from sqlalchemy import text
 from app.db import transaction
 from app.domain.reviews import name_match_score
 from app.repositories.campaigns import cancel_campaign_jobs
+from app.time_utils import utc_now
+
+# Expire a day before the maximum so a daily cleanup can run before the limit.
+GOOGLE_REVIEW_CACHE_DAYS = 29
 
 STAR_RATINGS = {
     "ONE": 1,
@@ -28,56 +31,52 @@ def import_google_review(review: dict[str, Any]) -> dict[str, Any]:
     star_value = review.get("starRating")
     star_rating = STAR_RATINGS.get(str(star_value))
     created_at = _parse_datetime(review.get("createTime"))
-    updated_at = _parse_datetime(review.get("updateTime"))
+    now = utc_now()
+    if not created_at or not now - timedelta(days=GOOGLE_REVIEW_CACHE_DAYS) < created_at <= now:
+        return {"match_status": "outside_cache_window"}
 
     with transaction() as connection:
-        existing = (
+        lock_google_review_matching(connection)
+        cached = (
             connection.execute(
                 text(
                     """
-                SELECT campaign_id, match_status FROM google_reviews
-                WHERE google_review_id = :review_id
-                """
-                ),
-                {"review_id": review_id},
-            )
-            .mappings()
-            .first()
-        )
-        connection.execute(
-            text(
-                """
                 INSERT INTO google_reviews (
-                    google_review_id, reviewer_name, star_rating, review_comment,
-                    review_created_at, review_updated_at, raw_payload
+                    google_review_id, reviewer_name, star_rating, review_created_at
                 ) VALUES (
-                    :review_id, :reviewer_name, :star_rating, :comment,
-                    :created_at, :updated_at, CAST(:payload AS JSONB)
+                    :review_id, :reviewer_name, :star_rating, :created_at
                 )
                 ON CONFLICT (google_review_id)
                 DO UPDATE SET
                     reviewer_name = EXCLUDED.reviewer_name,
                     star_rating = EXCLUDED.star_rating,
-                    review_comment = EXCLUDED.review_comment,
                     review_created_at = EXCLUDED.review_created_at,
-                    review_updated_at = EXCLUDED.review_updated_at,
-                    raw_payload = EXCLUDED.raw_payload,
+                    review_comment = NULL,
+                    review_updated_at = NULL,
+                    raw_payload = '{}'::jsonb,
                     updated_at = NOW()
+                RETURNING campaign_id, match_status
                 """
-            ),
-            {
-                "review_id": review_id,
-                "reviewer_name": reviewer_name,
-                "star_rating": star_rating,
-                "comment": review.get("comment"),
-                "created_at": created_at,
-                "updated_at": updated_at,
-                "payload": json.dumps(review),
-            },
+                ),
+                {
+                    "review_id": review_id,
+                    "reviewer_name": reviewer_name,
+                    "star_rating": star_rating,
+                    "created_at": created_at,
+                },
+            )
+            .mappings()
+            .one()
         )
-        if existing and existing["match_status"] == "matched":
-            return {"review_id": review_id, "match_status": "matched", "existing": True}
-        if not reviewer_name or not created_at:
+        if cached["match_status"] in {"matched", "ignored"}:
+            return {
+                "review_id": review_id,
+                "match_status": cached["match_status"],
+                "existing": True,
+            }
+        if not reviewer_name:
+            if cached["match_status"] == "candidate":
+                _set_review_match(connection, review_id, None, "unmatched", None)
             return {"review_id": review_id, "match_status": "unmatched"}
 
         candidates = (
@@ -88,8 +87,7 @@ def import_google_review(review: dict[str, Any]) -> dict[str, Any]:
                 FROM review_campaigns
                 WHERE status IN ('active', 'completed')
                   AND created_at BETWEEN :window_start AND :window_end
-                ORDER BY created_at DESC
-                LIMIT 100
+                ORDER BY created_at DESC, id DESC
                 """
                 ),
                 {
@@ -107,67 +105,88 @@ def import_google_review(review: dict[str, Any]) -> dict[str, Any]:
         strong = [(score, candidate) for score, candidate in scored if score == 1.0]
         if len(strong) == 1:
             campaign_id = int(strong[0][1]["id"])
-            connection.execute(
-                text(
-                    """
-                    UPDATE google_reviews
-                    SET campaign_id = :campaign_id, match_status = 'matched',
-                        match_confidence = 0.950, updated_at = NOW()
-                    WHERE google_review_id = :review_id
-                    """
-                ),
-                {"campaign_id": campaign_id, "review_id": review_id},
-            )
-            connection.execute(
+            confirmed = connection.execute(
                 text(
                     """
                     UPDATE review_campaigns
                     SET status = 'confirmed', confirmed_at = COALESCE(confirmed_at, NOW()),
-                        google_review_id = :review_id,
-                        google_reviewer_name = :reviewer_name,
                         updated_at = NOW()
-                    WHERE id = :campaign_id
+                    WHERE id = :campaign_id AND status IN ('active', 'completed')
                     """
                 ),
-                {
-                    "campaign_id": campaign_id,
-                    "review_id": review_id,
-                    "reviewer_name": reviewer_name,
-                },
+                {"campaign_id": campaign_id},
             )
-            cancel_campaign_jobs(campaign_id, "matched Google review", connection=connection)
-            return {"review_id": review_id, "match_status": "matched", "campaign_id": campaign_id}
+            if confirmed.rowcount:
+                _set_review_match(connection, review_id, campaign_id, "matched", 0.950)
+                cancel_campaign_jobs(campaign_id, "matched Google review", connection=connection)
+                return {
+                    "review_id": review_id,
+                    "match_status": "matched",
+                    "campaign_id": campaign_id,
+                }
 
         candidate_scores = [(score, candidate) for score, candidate in scored if score >= 0.5]
         if candidate_scores:
             best_score, best_candidate = max(candidate_scores, key=lambda item: item[0])
-            connection.execute(
-                text(
-                    """
-                    UPDATE google_reviews
-                    SET campaign_id = :campaign_id, match_status = 'candidate',
-                        match_confidence = :confidence, updated_at = NOW()
-                    WHERE google_review_id = :review_id
-                    """
-                ),
-                {
-                    "campaign_id": int(best_candidate["id"]),
-                    "confidence": round(best_score, 3),
-                    "review_id": review_id,
-                },
+            _set_review_match(
+                connection, review_id, int(best_candidate["id"]), "candidate", round(best_score, 3)
             )
             return {
                 "review_id": review_id,
                 "match_status": "candidate",
                 "campaign_id": int(best_candidate["id"]),
             }
+        if cached["match_status"] == "candidate":
+            _set_review_match(connection, review_id, None, "unmatched", None)
         return {"review_id": review_id, "match_status": "unmatched"}
+
+
+def _set_review_match(
+    connection, review_id: str, campaign_id: int | None, status: str, confidence: float | None
+) -> None:
+    connection.execute(
+        text(
+            """
+            UPDATE google_reviews
+            SET campaign_id = :campaign_id, match_status = :status,
+                match_confidence = :confidence, updated_at = NOW()
+            WHERE google_review_id = :review_id
+            """
+        ),
+        {
+            "campaign_id": campaign_id,
+            "status": status,
+            "confidence": confidence,
+            "review_id": review_id,
+        },
+    )
+
+
+def expire_google_review_cache() -> int:
+    with transaction() as connection:
+        result = connection.execute(
+            text(
+                """
+                DELETE FROM google_reviews
+                WHERE LEAST(imported_at, COALESCE(review_created_at, imported_at)) <=
+                      NOW() - (:days * INTERVAL '1 day')
+                """
+            ),
+            {"days": GOOGLE_REVIEW_CACHE_DAYS},
+        )
+        return int(result.rowcount or 0)
+
+
+def lock_google_review_matching(connection) -> None:
+    # Serialize updates to the review and campaign tables.
+    connection.execute(text("SELECT pg_advisory_xact_lock(hashtext('google-review-matching'))"))
 
 
 def _parse_datetime(value: Any) -> datetime | None:
     if not value:
         return None
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
     except ValueError:
         return None

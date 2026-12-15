@@ -150,7 +150,7 @@ def confirm(campaign_id: int):
     validate_csrf()
     reviewer_name = (request.form.get("reviewer_name") or "").strip()
     google_review_id = (request.form.get("google_review_id") or "").strip() or None
-    if not reviewer_name or len(reviewer_name) > 120:
+    if not google_review_id and (not reviewer_name or len(reviewer_name) > 120):
         abort(400, "Reviewer name is required and must be no more than 120 characters")
     result = confirm_campaign(campaign_id, reviewer_name, google_review_id=google_review_id)
     if not result:

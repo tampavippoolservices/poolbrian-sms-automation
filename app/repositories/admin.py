@@ -6,6 +6,7 @@ from sqlalchemy import text
 
 from app.db import transaction
 from app.repositories.campaigns import cancel_campaign_jobs
+from app.repositories.google_reviews import GOOGLE_REVIEW_CACHE_DAYS, lock_google_review_matching
 
 
 def confirm_campaign(
@@ -15,6 +16,27 @@ def confirm_campaign(
     google_review_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     with transaction() as connection:
+        lock_google_review_matching(connection)
+        if google_review_id:
+            current_match = connection.execute(
+                text(
+                    """
+                    SELECT 1 FROM google_reviews
+                    WHERE google_review_id = :review_id AND campaign_id = :campaign_id
+                      AND match_status = 'candidate'
+                      AND LEAST(imported_at, COALESCE(review_created_at, imported_at)) >
+                          NOW() - (:cache_days * INTERVAL '1 day')
+                    FOR UPDATE
+                    """
+                ),
+                {
+                    "review_id": google_review_id,
+                    "campaign_id": campaign_id,
+                    "cache_days": GOOGLE_REVIEW_CACHE_DAYS,
+                },
+            ).first()
+            if not current_match:
+                return None
         before = (
             connection.execute(
                 text("SELECT * FROM review_campaigns WHERE id = :id FOR UPDATE"),
@@ -32,8 +54,7 @@ def confirm_campaign(
                 UPDATE review_campaigns
                 SET status = 'confirmed',
                     confirmed_at = COALESCE(confirmed_at, NOW()),
-                    google_reviewer_name = :reviewer_name,
-                    google_review_id = COALESCE(:google_review_id, google_review_id),
+                    google_reviewer_name = COALESCE(:reviewer_name, google_reviewer_name),
                     updated_at = NOW()
                 WHERE id = :id
                 RETURNING *
@@ -41,8 +62,7 @@ def confirm_campaign(
                 ),
                 {
                     "id": campaign_id,
-                    "reviewer_name": reviewer_name,
-                    "google_review_id": google_review_id,
+                    "reviewer_name": None if google_review_id else reviewer_name,
                 },
             )
             .mappings()
@@ -68,6 +88,7 @@ def undo_campaign_confirmation(
     campaign_id: int,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     with transaction() as connection:
+        lock_google_review_matching(connection)
         before = (
             connection.execute(
                 text(
@@ -106,7 +127,7 @@ def undo_campaign_confirmation(
             text(
                 """
                 UPDATE google_reviews
-                SET campaign_id = NULL, match_status = 'unmatched',
+                SET campaign_id = NULL, match_status = 'ignored',
                     match_confidence = NULL, updated_at = NOW()
                 WHERE campaign_id = :campaign_id
                 """

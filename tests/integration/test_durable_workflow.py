@@ -1,12 +1,14 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
 
+from app.config import AppConfig
 from app.db import transaction
 from app.domain.jobs import provider_status_rank
 from app.repositories.campaigns import create_completed_service_workflow
 from app.repositories.events import claim_inbound_events, store_inbound_event
+from app.repositories.google_reviews import expire_google_review_cache, import_google_review
 from app.repositories.jobs import (
     claim_message_jobs,
     mark_accepted,
@@ -21,8 +23,84 @@ from app.repositories.service_notices import (
     service_notice_candidate_page,
     service_notice_candidates,
 )
+from app.time_utils import utc_now
+from app.workers import sync_google_reviews_if_due
 
 pytestmark = pytest.mark.integration
+
+
+def test_google_review_cache_expiry_keeps_campaign_confirmation() -> None:
+    now = utc_now()
+    campaign = create_completed_service_workflow(
+        source_job_id=9000,
+        customer_id=500,
+        customer_name="Test Reviewer",
+        phone_e164="+18135551210",
+        email_normalized=None,
+        now=now,
+        timezone_name="America/New_York",
+        sms_delay_hours=3,
+        email_hour=10,
+        suppression_days=120,
+        max_attempts=5,
+    )
+    review = {
+        "reviewId": "review-500",
+        "reviewer": {"displayName": "Test Reviewer"},
+        "starRating": "FIVE",
+        "comment": "Review text should never be stored.",
+        "createTime": now.isoformat(),
+    }
+    assert import_google_review(review)["match_status"] == "matched"
+    assert import_google_review(review)["existing"] is True
+    with transaction() as connection:
+        cached = connection.execute(
+            text("SELECT review_comment, raw_payload FROM google_reviews")
+        ).one()
+        assert tuple(cached) == (None, {})
+        connection.execute(
+            text("UPDATE google_reviews SET review_created_at = NOW() - INTERVAL '30 days'")
+        )
+
+    review["createTime"] = (now - timedelta(days=30)).isoformat()
+    assert import_google_review(review)["match_status"] == "outside_cache_window"
+    assert expire_google_review_cache() == 1
+    with transaction() as connection:
+        saved = connection.execute(
+            text(
+                """
+                SELECT status, confirmed_at, google_review_id, google_reviewer_name
+                FROM review_campaigns WHERE id = :id
+                """
+            ),
+            {"id": campaign["campaign_id"]},
+        ).one()
+        assert saved.status == "confirmed"
+        assert saved.confirmed_at
+        assert saved.google_review_id is None
+        assert saved.google_reviewer_name is None
+        assert (
+            connection.execute(
+                text("SELECT status FROM message_jobs WHERE message_kind = 'initial_review_sms'")
+            ).scalar_one()
+            == "cancelled"
+        )
+
+
+def test_google_sync_scheduler_respects_recent_success(monkeypatch) -> None:
+    from app.repositories.heartbeats import heartbeat_succeeded
+
+    monkeypatch.setenv("GOOGLE_SYNC_ENABLED", "true")
+    config = AppConfig.from_environment()
+
+    def run_sync(_config):
+        result = {"imported": 1}
+        heartbeat_succeeded("sync_google_reviews", result)
+        return result
+
+    monkeypatch.setattr("app.workers.sync_google_reviews", run_sync)
+    assert sync_google_reviews_if_due(config) == {"imported": 1}
+    assert sync_google_reviews_if_due(config) == {"status": "not_due"}
 
 
 def test_completed_workflow_is_idempotent_and_schedules_all_channels() -> None:
