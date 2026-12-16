@@ -15,6 +15,7 @@ from app.domain.bounces import extract_permanent_bounce
 from app.domain.contact import InvalidContact, normalize_email, normalize_us_phone
 from app.domain.jobs import provider_status_rank, retry_delay
 from app.domain.poolbrain_alerts import (
+    POOLBRAIN_ACTIVE_ALERT_STATUSES,
     POOLBRAIN_ALERT_EMAIL_KINDS,
     POOLBRAIN_ALERT_SMS_TYPES,
     POOLBRAIN_ALERT_TYPES,
@@ -733,6 +734,7 @@ def _process_poolbrain_event(
         raise ValueError("PoolBrain alert data is not a list")
 
     customers: dict[int, dict[str, Any]] = {}
+    lookup_error: PoolBrainRateLimited | RequestException | None = None
     for source_job in jobs:
         if not isinstance(source_job, dict):
             continue
@@ -753,8 +755,8 @@ def _process_poolbrain_event(
                     if alert_definition is None:
                         continue
                     alert_type, message_kind = alert_definition
-                    status = str(alert.get("status") or "Open").casefold()
-                    if status != "open":
+                    status = str(alert.get("status") or "Open").strip().casefold()
+                    if status not in POOLBRAIN_ACTIVE_ALERT_STATUSES:
                         continue
                     alert_id = _positive_int(alert.get("alertId"))
                     customer_id = _positive_int(source_job.get("CustomerID"))
@@ -764,12 +766,24 @@ def _process_poolbrain_event(
                             extra={"event": "invalid_alert", "external_id": event["external_id"]},
                         )
                         continue
-                    if customer_id not in customers:
-                        customer = client.customer(customer_id)
-                        if not customer:
-                            raise ValueError(f"PoolBrain customer {customer_id} was not found")
-                        customers[customer_id] = customer
-                    customer_name, phone, email = _poolbrain_alert_contacts(customers[customer_id])
+                    if customer_id not in customers and lookup_error is None:
+                        try:
+                            customer = client.customer(customer_id)
+                            if not customer:
+                                raise ValueError(f"PoolBrain customer {customer_id} was not found")
+                            customers[customer_id] = customer
+                        except PoolBrainRateLimited as exc:
+                            lookup_error = exc
+                        except RequestException as exc:
+                            if exc.response is not None and exc.response.status_code < 500:
+                                raise
+                            lookup_error = exc
+                    use_recent_service_contact = customer_id not in customers
+                    customer_name, phone, email = (
+                        ("Customer", None, None)
+                        if use_recent_service_contact
+                        else _poolbrain_alert_contacts(customers[customer_id])
+                    )
                     create_poolbrain_alert_jobs(
                         alert_id=alert_id,
                         alert_type=alert_type,
@@ -784,7 +798,10 @@ def _process_poolbrain_event(
                         inbound_event_id=int(event["id"]),
                         scheduled_at=utc_now(),
                         max_attempts=config.MESSAGE_MAX_ATTEMPTS,
+                        use_recent_service_contact=use_recent_service_contact,
                     )
+    if lookup_error is not None:
+        raise lookup_error
 
 
 def _poolbrain_alert_contacts(customer: dict[str, Any]) -> tuple[str, str | None, str | None]:

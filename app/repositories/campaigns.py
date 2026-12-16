@@ -6,12 +6,48 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import text
+from sqlalchemy.engine import Connection
 
 from app.db import transaction
 from app.domain.contact import InvalidContact, normalize_us_phone
 from app.domain.reviews import review_message_schedule
 
 RECENT_SERVICE_DELIVERY = "recent_service_delivery"
+
+
+def _recent_service_sms_contact(
+    connection: Connection, customer_id: int, now: datetime
+) -> tuple[str, str] | None:
+    contact = connection.execute(
+        text(
+            """
+            SELECT sms.destination_normalized, sms.template_data->>'customer_name' AS name
+            FROM (
+                SELECT destination_normalized, template_data, delivered_at, status, provider
+                FROM message_jobs
+                WHERE customer_id = :customer_id
+                  AND message_kind = 'completed_service_sms'
+                  AND template_data->>'contact_source' IS DISTINCT FROM :fallback_source
+                ORDER BY id DESC
+                LIMIT 1
+            ) AS sms
+            WHERE sms.status = 'delivered' AND sms.provider = 'twilio'
+              AND sms.delivered_at >= CAST(:now AS TIMESTAMPTZ) - INTERVAL '30 days'
+              AND NOT EXISTS (
+                  SELECT 1 FROM communication_preferences
+                  WHERE channel = 'sms' AND suppressed
+                    AND destination_normalized = sms.destination_normalized
+              )
+            """
+        ),
+        {"customer_id": customer_id, "now": now, "fallback_source": RECENT_SERVICE_DELIVERY},
+    ).first()
+    if not contact:
+        return None
+    try:
+        return str(contact.name or "Customer"), normalize_us_phone(contact.destination_normalized)
+    except InvalidContact:
+        return None
 
 
 def enqueue_completed_service_from_recent_delivery(
@@ -27,44 +63,21 @@ def enqueue_completed_service_from_recent_delivery(
             {"key": f"completed-job:{source_job_id}"},
         )
         key = f"completed-service:{source_job_id}"
-        contact = connection.execute(
+        already_handled = connection.execute(
             text(
                 """
-                SELECT sms.destination_normalized, sms.template_data->>'customer_name' AS name
-                FROM (
-                    SELECT destination_normalized, template_data, delivered_at, status, provider
-                    FROM message_jobs
-                    WHERE customer_id = :customer_id
-                      AND message_kind = 'completed_service_sms'
-                      AND template_data->>'contact_source' IS DISTINCT FROM :fallback_source
-                    ORDER BY id DESC
-                    LIMIT 1
-                ) AS sms
-                WHERE sms.status = 'delivered' AND sms.provider = 'twilio'
-                  AND sms.delivered_at >= CAST(:now AS TIMESTAMPTZ) - INTERVAL '30 days'
-                  AND NOT EXISTS (SELECT 1 FROM processed_jobs WHERE record_id = :source_job_id)
-                  AND NOT EXISTS (SELECT 1 FROM message_jobs WHERE idempotency_key = :key)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM communication_preferences
-                      WHERE channel = 'sms' AND suppressed
-                        AND destination_normalized = sms.destination_normalized
-                  )
+                SELECT EXISTS (SELECT 1 FROM processed_jobs WHERE record_id = :source_job_id)
+                    OR EXISTS (SELECT 1 FROM message_jobs WHERE idempotency_key = :key)
                 """
             ),
-            {
-                "customer_id": customer_id,
-                "source_job_id": source_job_id,
-                "key": key,
-                "now": now,
-                "fallback_source": RECENT_SERVICE_DELIVERY,
-            },
-        ).first()
+            {"source_job_id": source_job_id, "key": key},
+        ).scalar_one()
+        if already_handled:
+            return False
+        contact = _recent_service_sms_contact(connection, customer_id, now)
         if not contact:
             return False
-        try:
-            destination = normalize_us_phone(contact.destination_normalized or "")
-        except InvalidContact:
-            return False
+        customer_name, destination = contact
         # Leave the source available for the normal review workflow once PoolBrain recovers.
         return _insert_message_job(
             connection,
@@ -76,7 +89,7 @@ def enqueue_completed_service_from_recent_delivery(
             destination=destination,
             template_key="completed_service_sms",
             template_data={
-                "customer_name": contact.name,
+                "customer_name": customer_name,
                 "source_job_id": source_job_id,
                 "contact_source": RECENT_SERVICE_DELIVERY,
             },
@@ -311,8 +324,14 @@ def create_poolbrain_alert_jobs(
     inbound_event_id: int,
     scheduled_at: datetime,
     max_attempts: int,
+    use_recent_service_contact: bool = False,
 ) -> bool:
     with transaction() as connection:
+        if use_recent_service_contact:
+            recent = _recent_service_sms_contact(connection, customer_id, scheduled_at)
+            if not recent:
+                return False
+            customer_name, phone_e164 = recent
         claimed = connection.execute(
             text(
                 """
@@ -333,11 +352,42 @@ def create_poolbrain_alert_jobs(
                 "status": "queued" if phone_e164 or email_normalized else "no_eligible_contact",
             },
         ).first()
+        sms_key = f"water-alert:{alert_id}"
         if not claimed:
-            return False
+            if use_recent_service_contact or not email_normalized:
+                return False
+            # An SMS queued while PoolBrain was unavailable can still be followed by its email.
+            fallback_sms_exists = connection.execute(
+                text(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM message_jobs
+                        WHERE idempotency_key = :key AND customer_id = :customer_id
+                          AND message_kind = :kind
+                          AND template_data->>'contact_source' = :source
+                    )
+                    """
+                ),
+                {
+                    "key": sms_key,
+                    "customer_id": customer_id,
+                    "kind": f"{message_kind}_sms",
+                    "source": RECENT_SERVICE_DELIVERY,
+                },
+            ).scalar_one()
+            if not fallback_sms_exists:
+                return False
+            phone_e164 = None
+        template_data = {
+            "customer_name": customer_name,
+            "alert_id": alert_id,
+            "source_job_id": source_job_id,
+        }
+        if use_recent_service_contact:
+            template_data["contact_source"] = RECENT_SERVICE_DELIVERY
         for channel, destination, key in (
-            ("sms", phone_e164, f"water-alert:{alert_id}"),
-            ("email", email_normalized, f"water-alert:{alert_id}:email"),
+            ("sms", phone_e164, sms_key),
+            ("email", email_normalized, f"{sms_key}:email"),
         ):
             if not destination:
                 continue
@@ -351,11 +401,7 @@ def create_poolbrain_alert_jobs(
                 message_kind=kind,
                 destination=destination,
                 template_key=kind,
-                template_data={
-                    "customer_name": customer_name,
-                    "alert_id": alert_id,
-                    "source_job_id": source_job_id,
-                },
+                template_data=template_data,
                 scheduled_at=scheduled_at,
                 max_attempts=max_attempts,
                 inbound_event_id=inbound_event_id,
