@@ -12,6 +12,23 @@ class RenderedMessage:
     html: str | None = None
 
 
+ACCESS_ALERT_COPY = {
+    "no_access": (
+        "Pool service update: We couldn't access your pool",
+        "Our technician couldn't access your pool during our most recent visit. "
+        "Please call us at (813) 442-1960 so we can arrange access and confirm the next step "
+        "for your service.",
+    ),
+    "dog_out": (
+        "Pool service update: Please secure your dog before our next visit",
+        "Our technician found your dog loose during our most recent visit. "
+        "For your dog's safety and our technician's, please keep your dog indoors or in a "
+        "separate secured area before our next visit. If you have questions about your "
+        "service, please reply or call us at (813) 442-1960.",
+    ),
+}
+
+
 def render_message(
     *,
     template_key: str,
@@ -52,6 +69,20 @@ def render_message(
             html=(
                 f"<p>Hi {safe_name},</p><p>{notice}</p>"
                 f"<p>{contact}</p><p>Tampa VIP Pool Services</p>"
+            ),
+        )
+    alert_kind, _, channel = template_key.rpartition("_")
+    if alert_kind in ACCESS_ALERT_COPY and channel in {"sms", "email"}:
+        subject, notice = ACCESS_ALERT_COPY[alert_kind]
+        text_body = f"Hi {customer_name},\n\n{notice}\n\nThank you,\nTampa VIP Pool Services"
+        if channel == "sms":
+            return RenderedMessage(text=text_body)
+        return RenderedMessage(
+            subject=subject,
+            text=text_body,
+            html=(
+                f"<p>Hi {safe_name},</p><p>{escape(notice)}</p>"
+                "<p>Thank you,<br>Tampa VIP Pool Services</p>"
             ),
         )
     if template_key == "service_notice_sms":

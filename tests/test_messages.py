@@ -3,6 +3,18 @@ import pytest
 from app.messages import render_message
 
 
+@pytest.mark.parametrize("alert_kind", ["no_access", "dog_out"])
+def test_access_alert_sms_matches_email_body(alert_kind: str) -> None:
+    options = {"data": {"customer_name": "Taylor"}, "public_base_url": "https://example.com"}
+    sms = render_message(template_key=f"{alert_kind}_sms", **options)
+    email = render_message(template_key=f"{alert_kind}_email", **options)
+
+    assert sms.text == email.text
+    assert sms.subject is None
+    assert email.subject
+    assert email.html
+
+
 def test_sms_review_link_is_on_separate_line() -> None:
     rendered = render_message(
         template_key="initial_review_sms",

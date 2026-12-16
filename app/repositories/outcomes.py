@@ -48,6 +48,7 @@ def set_processed_alert_outcome(
     source_job_id: int | None,
     status: str,
     *,
+    alert_type: str,
     provider_message_id: str | None = None,
     error: str | None = None,
 ) -> None:
@@ -59,7 +60,7 @@ def set_processed_alert_outcome(
                     alert_id, customer_id, job_id, alert_type, status,
                     twilio_message_sid, last_error
                 ) VALUES (
-                    :alert_id, :customer_id, :job_id, 'WaterLevelLow', :status,
+                    :alert_id, :customer_id, :job_id, :alert_type, :status,
                     :message_id, :error
                 )
                 ON CONFLICT (alert_id)
@@ -74,6 +75,7 @@ def set_processed_alert_outcome(
             ),
             {
                 "alert_id": alert_id,
+                "alert_type": alert_type,
                 "customer_id": customer_id,
                 "job_id": source_job_id,
                 "status": status,

@@ -54,6 +54,9 @@ def test_general_worker_excludes_website_leads(monkeypatch) -> None:
     assert "service_notice_sms" in disabled_kinds
     assert "water_level_low_email" not in disabled_kinds
     assert "water_level_low_email" in enabled_kinds
+    assert {"no_access_sms", "dog_out_sms"} <= set(disabled_kinds)
+    assert {"no_access_email", "dog_out_email"}.isdisjoint(disabled_kinds)
+    assert {"no_access_email", "dog_out_email"} <= set(enabled_kinds)
     assert "next_day_review_email" not in disabled_kinds
     assert "saturday_review_email" not in disabled_kinds
     assert "next_day_review_email" in enabled_kinds
