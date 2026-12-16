@@ -217,13 +217,14 @@ def _insert_message_job(
     return int(row.id) if row else None
 
 
-def create_water_alert_job(
+def create_water_alert_jobs(
     *,
     alert_id: int,
     customer_id: int,
     source_job_id: int | None,
     customer_name: str,
-    phone_e164: str,
+    phone_e164: str | None,
+    email_normalized: str | None,
     inbound_event_id: int,
     scheduled_at: datetime,
     max_attempts: int,
@@ -235,34 +236,46 @@ def create_water_alert_job(
                 INSERT INTO processed_alerts (
                     alert_id, customer_id, job_id, alert_type, status
                 ) VALUES (
-                    :alert_id, :customer_id, :job_id, 'WaterLevelLow', 'queued'
+                    :alert_id, :customer_id, :job_id, 'WaterLevelLow', :status
                 )
                 ON CONFLICT (alert_id) DO NOTHING
                 RETURNING alert_id
                 """
             ),
-            {"alert_id": alert_id, "customer_id": customer_id, "job_id": source_job_id},
+            {
+                "alert_id": alert_id,
+                "customer_id": customer_id,
+                "job_id": source_job_id,
+                "status": "queued" if phone_e164 or email_normalized else "no_eligible_contact",
+            },
         ).first()
         if not claimed:
             return False
-        _insert_message_job(
-            connection,
-            idempotency_key=f"water-alert:{alert_id}",
-            campaign_id=None,
-            customer_id=customer_id,
-            channel="sms",
-            message_kind="water_level_low_sms",
-            destination=phone_e164,
-            template_key="water_level_low_sms",
-            template_data={
-                "customer_name": customer_name,
-                "alert_id": alert_id,
-                "source_job_id": source_job_id,
-            },
-            scheduled_at=scheduled_at,
-            max_attempts=max_attempts,
-            inbound_event_id=inbound_event_id,
-        )
+        for channel, destination, key in (
+            ("sms", phone_e164, f"water-alert:{alert_id}"),
+            ("email", email_normalized, f"water-alert:{alert_id}:email"),
+        ):
+            if not destination:
+                continue
+            kind = f"water_level_low_{channel}"
+            _insert_message_job(
+                connection,
+                idempotency_key=key,
+                campaign_id=None,
+                customer_id=customer_id,
+                channel=channel,
+                message_kind=kind,
+                destination=destination,
+                template_key=kind,
+                template_data={
+                    "customer_name": customer_name,
+                    "alert_id": alert_id,
+                    "source_job_id": source_job_id,
+                },
+                scheduled_at=scheduled_at,
+                max_attempts=max_attempts,
+                inbound_event_id=inbound_event_id,
+            )
         return True
 
 

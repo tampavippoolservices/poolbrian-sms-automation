@@ -40,6 +40,20 @@ def render_message(
                 "convenient. Tampa VIP Pool Services"
             )
         )
+    if template_key == "water_level_low_email":
+        notice = (
+            "Your pool technician noticed that your pool water level is low. "
+            "Please add water to the normal operating level when you can."
+        )
+        contact = "If you have questions, reply to this email or call us at (813) 442-1960."
+        return RenderedMessage(
+            subject="Pool service alert: Low water level",
+            text=f"Hi {customer_name},\n\n{notice}\n\n{contact}\n\nTampa VIP Pool Services",
+            html=(
+                f"<p>Hi {safe_name},</p><p>{notice}</p>"
+                f"<p>{contact}</p><p>Tampa VIP Pool Services</p>"
+            ),
+        )
     if template_key == "service_notice_sms":
         message_body = str(data.get("message_body") or "").strip()
         if not message_body:

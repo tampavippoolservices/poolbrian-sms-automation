@@ -1,8 +1,13 @@
+import hashlib
+import hmac
+import json
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import text
 
+from app import create_app, workers
 from app.config import AppConfig
 from app.db import transaction
 from app.domain.jobs import provider_status_rank
@@ -27,6 +32,88 @@ from app.time_utils import utc_now
 from app.workers import sync_google_reviews_if_due
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.parametrize("legacy_envelope", [False, True])
+def test_signed_water_alert_queues_each_eligible_channel_once(monkeypatch, legacy_envelope) -> None:
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("OUTLOOK_SEND_ENABLED", "true")
+    secret = b"test-poolbrain-secret"
+    monkeypatch.setenv("POOLBRAIN_WEBHOOK_SIGNING_SECRET", secret.decode())
+    config = AppConfig.from_environment()
+    client = create_app({"TESTING": True}).test_client()
+    phone = "+18135550123"
+    email = "pool-customer@example.com"
+    customers = {
+        1: {"CustomerName": "Test <Customer>", "Phone": phone, "Email": email},
+        2: {
+            "CustomerName": "Email Only",
+            "Contacts": [{"IsPrimary": True, "Email": "primary@example.com"}],
+        },
+        3: {"CustomerName": "Opted Out", "Phone": "+18135550124", "Email": email},
+    }
+    monkeypatch.setattr(workers, "PoolBrainClient", lambda: SimpleNamespace(customer=customers.get))
+    save_preference("sms", "+18135550124", True, "test", "stop")
+
+    jobs = [
+        {
+            "JobID": 200 + customer,
+            "CustomerID": customer,
+            "AlertCategories": [{
+                "IssueReport": [
+                    {"AlertName": "Repair Needed", "alertId": 300 + customer, "status": "Open"},
+                    {"AlertName": "Water Level Low", "alertId": 400 + customer, "status": "Closed"},
+                ],
+                "CustomAlert": [
+                    {"AlertName": name, "alertId": 500 + customer, "status": "Open"},
+                ],
+            }],
+        }
+        for customer, name in ((1, "Water Level Low"), (2, "WaterLevelLow"), (3, "Water Level Low"))
+    ]
+    for event_id in ("first-delivery", "second-delivery", "first-delivery"):
+        body = json.dumps({
+            "id": event_id,
+            "event": "alert.triggered",
+            "data": {"data": jobs} if legacy_envelope else jobs,
+        }).encode()
+        signature = hmac.new(secret, body, hashlib.sha256).hexdigest()
+        response = client.post(
+            "/webhooks/poolbrain", data=body, content_type="application/json",
+            headers={"X-Webhook-Signature": "sha256=" + signature},
+        )
+        assert response.status_code == 202
+    assert workers.process_inbound_events(config) == {"claimed": 2, "completed": 2, "failed": 0}
+
+    with transaction() as connection:
+        assert connection.execute(text("SELECT count(*) FROM processed_alerts")).scalar_one() == 3
+        queued = connection.execute(text("""
+            SELECT customer_id, message_kind, destination_normalized
+            FROM message_jobs ORDER BY customer_id, message_kind
+        """)).all()
+    assert queued == [
+        (1, "water_level_low_email", email),
+        (1, "water_level_low_sms", phone),
+        (2, "water_level_low_email", "primary@example.com"),
+        (3, "water_level_low_email", email),
+    ]
+
+    sends = []
+
+    def mock_send(**message):
+        sends.append(message)
+        return SimpleNamespace(provider_message_id=f"test-{len(sends)}", provider_status="accepted")
+
+    monkeypatch.setattr(workers, "within_local_hours", lambda *_: True)
+    monkeypatch.setattr(workers, "TwilioSmsClient", lambda _: SimpleNamespace(send=mock_send))
+    monkeypatch.setattr(
+        workers, "MicrosoftGraphClient", lambda: SimpleNamespace(send_email=mock_send)
+    )
+    assert workers.process_due_messages(config)["accepted"] == 4
+    assert workers.process_due_messages(config)["claimed"] == 0
+    assert sum("body" in send for send in sends) == 1
+    assert sum("subject" in send for send in sends) == 3
+    assert any("&lt;Customer&gt;" in send.get("html_body", "") for send in sends)
 
 
 def test_google_review_cache_expiry_keeps_campaign_confirmation() -> None:

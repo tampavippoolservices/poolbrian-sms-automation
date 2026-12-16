@@ -98,7 +98,7 @@ def valid_poolbrain_webhook() -> bool:
         request.get_data(cache=True),
         hashlib.sha256,
     ).hexdigest()
-    return hmac.compare_digest(expected, signature)
+    return _constant_time_equal(expected, signature.removeprefix("sha256="))
 
 
 def valid_website_lead_webhook() -> bool:

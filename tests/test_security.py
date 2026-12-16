@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 
+import pytest
 from flask import Flask
 from twilio.request_validator import RequestValidator
 
@@ -11,7 +12,8 @@ from app.security import (
 )
 
 
-def test_poolbrain_hmac_uses_raw_request_body(monkeypatch) -> None:
+@pytest.mark.parametrize("prefix", ["sha256=", ""])
+def test_poolbrain_hmac_uses_raw_request_body(monkeypatch, prefix) -> None:
     app = Flask(__name__)
     body = b'{"event":"alert.triggered"}'
     secret = "poolbrain-secret"
@@ -22,9 +24,16 @@ def test_poolbrain_hmac_uses_raw_request_body(monkeypatch) -> None:
         method="POST",
         data=body,
         content_type="application/json",
-        headers={"X-Webhook-Signature": signature},
+        headers={"X-Webhook-Signature": prefix + signature},
     ):
         assert valid_poolbrain_webhook()
+    with app.test_request_context(
+        "/webhooks/poolbrain",
+        method="POST",
+        data=body + b" ",
+        headers={"X-Webhook-Signature": prefix + signature},
+    ):
+        assert not valid_poolbrain_webhook()
 
 
 def test_twilio_signature_includes_query_string(monkeypatch) -> None:

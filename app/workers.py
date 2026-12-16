@@ -17,7 +17,7 @@ from app.domain.jobs import provider_status_rank, retry_delay
 from app.messages import render_message
 from app.repositories.backfill import campaigns_missing_contacts, update_campaign_contacts
 from app.repositories.bounces import known_recent_email_destinations, record_permanent_bounce
-from app.repositories.campaigns import create_completed_service_workflow, create_water_alert_job
+from app.repositories.campaigns import create_completed_service_workflow, create_water_alert_jobs
 from app.repositories.events import (
     claim_inbound_events,
     complete_inbound_event,
@@ -626,63 +626,77 @@ def _process_poolbrain_event(
         return
     if payload.get("event") != "alert.triggered":
         return
-    outer = payload.get("data") or {}
-    jobs = outer.get("data", []) if isinstance(outer, dict) else []
+    jobs = payload.get("data")
+    if isinstance(jobs, dict):
+        jobs = jobs.get("data", [])
     if not isinstance(jobs, list):
         raise ValueError("PoolBrain alert data is not a list")
+
+    customers: dict[int, dict[str, Any]] = {}
     for source_job in jobs:
         if not isinstance(source_job, dict):
             continue
-        customer_id = _positive_int(source_job.get("CustomerID"))
-        source_job_id = _positive_int(source_job.get("JobID"))
         categories = source_job.get("AlertCategories", [])
         if not isinstance(categories, list):
             continue
         for category in categories:
-            reports = category.get("IssueReport", []) if isinstance(category, dict) else []
-            if not isinstance(reports, list):
+            if not isinstance(category, dict):
                 continue
-            for alert in reports:
-                if not isinstance(alert, dict):
+            for reports in category.values():
+                if not isinstance(reports, list):
                     continue
-                alert_name = alert.get("AlertName") or alert.get("type")
-                if alert_name != "WaterLevelLow":
-                    continue
-                alert_id = _positive_int(alert.get("alertId"))
-                if alert_id is None or customer_id is None:
-                    logger.warning(
-                        "Skipping PoolBrain alert with invalid identifiers",
-                        extra={"event": "invalid_alert", "external_id": event["external_id"]},
+                for alert in reports:
+                    if not isinstance(alert, dict):
+                        continue
+                    name = str(alert.get("AlertName") or alert.get("type") or "")
+                    if name.replace(" ", "").casefold() != "waterlevellow":
+                        continue
+                    status = str(alert.get("status") or "Open").casefold()
+                    if status != "open":
+                        continue
+                    alert_id = _positive_int(alert.get("alertId"))
+                    customer_id = _positive_int(source_job.get("CustomerID"))
+                    if alert_id is None or customer_id is None:
+                        logger.warning(
+                            "Skipping PoolBrain alert with invalid identifiers",
+                            extra={"event": "invalid_alert", "external_id": event["external_id"]},
+                        )
+                        continue
+                    if customer_id not in customers:
+                        customer = client.customer(customer_id)
+                        if not customer:
+                            raise ValueError(f"PoolBrain customer {customer_id} was not found")
+                        customers[customer_id] = customer
+                    customer_name, phone, email = _water_alert_contacts(customers[customer_id])
+                    create_water_alert_jobs(
+                        alert_id=alert_id,
+                        customer_id=customer_id,
+                        source_job_id=_positive_int(source_job.get("JobID")),
+                        customer_name=customer_name,
+                        phone_e164=phone if phone and not is_suppressed("sms", phone) else None,
+                        email_normalized=(
+                            email if email and not is_suppressed("email", email) else None
+                        ),
+                        inbound_event_id=int(event["id"]),
+                        scheduled_at=utc_now(),
+                        max_attempts=config.MESSAGE_MAX_ATTEMPTS,
                     )
-                    continue
-                customer = client.customer(customer_id)
-                if not customer:
-                    set_processed_alert_outcome(
-                        alert_id,
-                        customer_id,
-                        source_job_id,
-                        "customer_not_found",
-                    )
-                    continue
-                customer_name, phone, _email = _customer_contacts(customer)
-                if not phone:
-                    set_processed_alert_outcome(alert_id, customer_id, source_job_id, "no_phone")
-                    continue
-                if is_suppressed("sms", phone):
-                    set_processed_alert_outcome(
-                        alert_id, customer_id, source_job_id, "sms_suppressed"
-                    )
-                    continue
-                create_water_alert_job(
-                    alert_id=alert_id,
-                    customer_id=customer_id,
-                    source_job_id=source_job_id,
-                    customer_name=customer_name,
-                    phone_e164=phone,
-                    inbound_event_id=int(event["id"]),
-                    scheduled_at=utc_now(),
-                    max_attempts=config.MESSAGE_MAX_ATTEMPTS,
-                )
+
+
+def _water_alert_contacts(customer: dict[str, Any]) -> tuple[str, str | None, str | None]:
+    name, phone, email = _customer_contacts(customer)
+    contacts = customer.get("Contacts")
+    if isinstance(contacts, list) and (not phone or not email):
+        primary = next(
+            (
+                contact for contact in contacts
+                if isinstance(contact, dict) and contact.get("IsPrimary") is True
+            ),
+            {},
+        )
+        _, primary_phone, primary_email = _customer_contacts(primary)
+        return name, phone or primary_phone, email or primary_email
+    return name, phone, email
 
 
 def _customer_contacts(customer: dict[str, Any]) -> tuple[str, str | None, str | None]:
@@ -716,6 +730,8 @@ def _allowed_message_kinds(config: AppConfig) -> list[str]:
                 "admin_delivery_failure_sms",
             ]
         )
+        if config.OUTLOOK_SEND_ENABLED:
+            kinds.append("water_level_low_email")
     if within_local_hours(now, config.BUSINESS_TIMEZONE, 9, 19):
         kinds.extend(["initial_review_sms", "service_notice_sms"])
         if config.OUTLOOK_SEND_ENABLED:
