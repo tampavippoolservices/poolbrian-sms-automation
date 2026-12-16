@@ -180,6 +180,30 @@ def fail_inbound_event(
         )
 
 
+def defer_rate_limited_inbound_event(
+    event_id: int, worker_id: str, error: str, next_attempt_at: datetime
+) -> None:
+    with transaction() as connection:
+        connection.execute(
+            text(
+                """
+                UPDATE inbound_events
+                SET status = 'retry', next_attempt_at = :next_attempt_at,
+                    attempt_count = GREATEST(attempt_count - 1, 0),
+                    last_error = :error, updated_at = NOW(),
+                    locked_at = NULL, locked_by = NULL, lease_expires_at = NULL
+                WHERE id = :event_id AND locked_by = :worker_id AND status = 'leased'
+                """
+            ),
+            {
+                "event_id": event_id,
+                "worker_id": worker_id,
+                "error": error,
+                "next_attempt_at": next_attempt_at,
+            },
+        )
+
+
 def recover_stale_events() -> int:
     with transaction() as connection:
         result = connection.execute(

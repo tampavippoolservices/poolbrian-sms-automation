@@ -5,7 +5,26 @@ import responses
 
 from app.services.google import GoogleBusinessClient
 from app.services.microsoft import OUTLOOK_RECONNECT_CODE, MicrosoftApiError, MicrosoftGraphClient
+from app.services.poolbrain import PoolBrainClient, PoolBrainRateLimited
 from app.services.twilio import SmsSendError
+
+
+@responses.activate
+def test_poolbrain_rate_limit_defers_other_lookups_without_retrying(monkeypatch) -> None:
+    monkeypatch.setenv("POOLBRAIN_API_KEY", "test-key")
+    monkeypatch.setenv("POOLBRAIN_API_BASE_URL", "https://poolbrain.example.com")
+    responses.get(
+        "https://poolbrain.example.com/v2/customer_detail",
+        status=429,
+        headers={"Retry-After": "600"},
+    )
+    client = PoolBrainClient()
+    with pytest.raises(PoolBrainRateLimited) as first:
+        client.customer(123)
+    with pytest.raises(PoolBrainRateLimited) as second:
+        client.customer(124)
+    assert len(responses.calls) == 1
+    assert second.value.retry_at == first.value.retry_at
 
 
 @responses.activate

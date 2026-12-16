@@ -34,6 +34,17 @@ def delete_state(key: str) -> None:
         connection.execute(text("DELETE FROM automation_state WHERE key = :key"), {"key": key})
 
 
+def processed_job_ids(record_ids: set[int]) -> set[int]:
+    if not record_ids:
+        return set()
+    with transaction() as connection:
+        rows = connection.execute(
+            text("SELECT record_id FROM processed_jobs WHERE record_id = ANY(:record_ids)"),
+            {"record_ids": list(record_ids)},
+        ).scalars()
+        return {int(record_id) for record_id in rows}
+
+
 def baseline_completed_jobs(jobs: list[dict]) -> int:
     count = 0
     with transaction() as connection:

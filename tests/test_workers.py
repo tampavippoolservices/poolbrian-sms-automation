@@ -3,6 +3,7 @@ from typing import cast
 
 from app import workers
 from app.config import AppConfig
+from app.services.poolbrain import PoolBrainRateLimited
 
 
 def test_process_all_continues_after_independent_step_failure(monkeypatch) -> None:
@@ -13,6 +14,7 @@ def test_process_all_continues_after_independent_step_failure(monkeypatch) -> No
         raise RuntimeError("PoolBrain unavailable")
 
     monkeypatch.setattr(workers, "recover_stale_work", lambda: {"recovered": 0})
+    monkeypatch.setattr(workers, "reconcile_agreement_drafts", lambda: {})
     monkeypatch.setattr(workers, "poll_completed_services", fail_completed)
     monkeypatch.setattr(
         workers, "sync_google_reviews_if_due", lambda _config: {"status": "disabled"}
@@ -30,10 +32,63 @@ def test_process_all_continues_after_independent_step_failure(monkeypatch) -> No
 
     result = workers.process_all(cast(AppConfig, object()))
 
-    assert called == ["completed", "events", "messages"]
+    assert called == ["events", "messages", "completed"]
     assert result["success"] is False
     assert result["errors"] == {"completed_services": "RuntimeError"}
     assert result["messages"] == {"accepted": 1}
+
+
+def test_completed_poll_skips_processed_jobs_and_defers_after_rate_limit(monkeypatch) -> None:
+    records = [
+        {"RecordID": record_id, "CustomerId": customer_id}
+        for record_id, customer_id in ((1, 10), (2, 20), (3, 20), (4, 30), (5, 40))
+    ]
+    state = {"completed_service_baseline_v2": "complete"}
+    looked_up = []
+    created = []
+    rate_limit = PoolBrainRateLimited("600")
+
+    def find_customer(customer_id):
+        looked_up.append(customer_id)
+        if customer_id == 30:
+            raise rate_limit
+        return {"CustomerName": "Taylor", "Phone": "+18135550110"}
+
+    monkeypatch.setattr(workers, "within_local_hours", lambda *_: True)
+    monkeypatch.setattr(workers, "heartbeat_started", lambda *_: None)
+    monkeypatch.setattr(workers, "heartbeat_succeeded", lambda *_: None)
+    monkeypatch.setattr(workers, "get_state", state.get)
+    monkeypatch.setattr(workers, "set_state", state.__setitem__)
+    monkeypatch.setattr(workers, "processed_job_ids", lambda ids: {1} & ids)
+    monkeypatch.setattr(
+        workers,
+        "PoolBrainClient",
+        lambda: SimpleNamespace(recent_completed_jobs=lambda **_: records, customer=find_customer),
+    )
+
+    def create_workflow(**values):
+        created.append(values["source_job_id"])
+        return {"created": True}
+
+    monkeypatch.setattr(workers, "create_completed_service_workflow", create_workflow)
+    config = cast(AppConfig, SimpleNamespace(
+        BUSINESS_TIMEZONE="America/New_York",
+        REVIEW_SMS_DELAY_HOURS=3,
+        REVIEW_EMAIL_HOUR=10,
+        REVIEW_SUPPRESSION_DAYS=120,
+        MESSAGE_MAX_ATTEMPTS=5,
+    ))
+    result = workers.poll_completed_services(config)
+    assert result == {
+        "status": "rate_limited",
+        "retry_at": int(rate_limit.retry_at.timestamp()) + 1,
+        "created": 2,
+        "skipped": 1,
+        "failed": 0,
+    }
+    assert workers.poll_completed_services(config)["created"] == 0
+    assert looked_up == [20, 30]
+    assert created == [2, 3]
 
 
 def test_general_worker_excludes_website_leads(monkeypatch) -> None:

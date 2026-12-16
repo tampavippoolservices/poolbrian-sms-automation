@@ -28,10 +28,47 @@ from app.repositories.service_notices import (
     service_notice_candidate_page,
     service_notice_candidates,
 )
+from app.repositories.state import baseline_completed_jobs, processed_job_ids
+from app.services.poolbrain import PoolBrainRateLimited
 from app.time_utils import utc_now
 from app.workers import sync_google_reviews_if_due
 
 pytestmark = pytest.mark.integration
+
+
+def test_processed_job_lookup_keeps_unseen_ids_eligible() -> None:
+    baseline_completed_jobs([{"RecordID": 9_000_000_001, "CustomerId": 1}])
+    assert processed_job_ids({9_000_000_001, 9_000_000_002}) == {9_000_000_001}
+    assert processed_job_ids(set()) == set()
+
+
+def test_rate_limited_alert_defers_without_spending_its_attempt_budget(monkeypatch) -> None:
+    monkeypatch.setenv("APP_ENV", "test")
+    config = AppConfig.from_environment()
+    rate_limit = PoolBrainRateLimited("600")
+
+    def raise_rate_limit(*_):
+        raise rate_limit
+
+    monkeypatch.setattr(workers, "_process_poolbrain_event", raise_rate_limit)
+    row_id, _ = store_inbound_event(
+        provider="poolbrain",
+        event_type="alert.triggered",
+        external_id="rate-limited-alert",
+        payload={},
+        payload_sha256="digest",
+        max_attempts=1,
+    )
+    assert workers.process_inbound_events(config) == {
+        "claimed": 1, "completed": 0, "failed": 0, "rate_limited": 1,
+    }
+    assert workers.process_inbound_events(config)["claimed"] == 0
+    with transaction() as connection:
+        saved = connection.execute(
+            text("SELECT status, attempt_count, next_attempt_at FROM inbound_events WHERE id=:id"),
+            {"id": row_id},
+        ).one()
+    assert tuple(saved) == ("retry", 0, rate_limit.retry_at)
 
 
 @pytest.mark.parametrize("legacy_envelope", [False, True])

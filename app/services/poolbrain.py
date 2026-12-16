@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -19,6 +20,22 @@ class PoolBrainCreatePending(PoolBrainError):
     pass
 
 
+class PoolBrainRateLimited(PoolBrainError):
+    def __init__(self, retry_after: str | None) -> None:
+        super().__init__("PoolBrain returned HTTP 429 (Too Many Requests)")
+        now = datetime.now(UTC)
+        self.retry_at = now + timedelta(minutes=5)
+        if retry_after:
+            try:
+                if retry_after.isascii() and retry_after.isdecimal():
+                    self.retry_at = now + timedelta(seconds=int(retry_after))
+                else:
+                    self.retry_at = parsedate_to_datetime(retry_after).astimezone(UTC)
+            except (ValueError, TypeError, OverflowError):
+                pass
+        self.retry_at = max(self.retry_at, now + timedelta(seconds=30))
+
+
 class PoolBrainClient:
     def __init__(self) -> None:
         self.base_url = os.getenv("POOLBRAIN_API_BASE_URL", "https://prodapi.poolbrain.com").rstrip(
@@ -26,7 +43,8 @@ class PoolBrainClient:
         )
         self.api_key = os.getenv("POOLBRAIN_API_KEY", "")
         self.company_id = os.getenv("POOLBRAIN_COMPANY_ID", "").strip()
-        self.session = resilient_session()
+        self.session = resilient_session(retry_rate_limits=False)
+        self._rate_limit: PoolBrainRateLimited | None = None
 
     def _headers(self) -> dict[str, str]:
         headers = {"ACCESS-KEY": self.api_key, "Accept": "application/json"}
@@ -39,12 +57,17 @@ class PoolBrainClient:
             raise PoolBrainError("POOLBRAIN_API_KEY is not configured")
         if not path.startswith("/"):
             raise PoolBrainError("PoolBrain path must begin with /")
+        if self._rate_limit and self._rate_limit.retry_at > datetime.now(UTC):
+            raise self._rate_limit
         response = self.session.get(
             self.base_url + path,
             params=params,
             headers=self._headers(),
             timeout=(3.05, 10),
         )
+        if response.status_code == 429:
+            self._rate_limit = PoolBrainRateLimited(response.headers.get("Retry-After"))
+            raise self._rate_limit
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
