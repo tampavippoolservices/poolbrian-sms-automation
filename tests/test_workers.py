@@ -52,6 +52,8 @@ def test_general_worker_excludes_website_leads(monkeypatch) -> None:
 
     assert "initial_review_sms" in disabled_kinds
     assert "service_notice_sms" in disabled_kinds
+    assert "water_level_low_email" not in disabled_kinds
+    assert "water_level_low_email" in enabled_kinds
     assert "next_day_review_email" not in disabled_kinds
     assert "saturday_review_email" not in disabled_kinds
     assert "next_day_review_email" in enabled_kinds
