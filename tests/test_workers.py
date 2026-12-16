@@ -14,7 +14,7 @@ def test_process_all_continues_after_independent_step_failure(monkeypatch) -> No
         raise RuntimeError("PoolBrain unavailable")
 
     monkeypatch.setattr(workers, "recover_stale_work", lambda: {"recovered": 0})
-    monkeypatch.setattr(workers, "reconcile_agreement_drafts", lambda: {})
+    monkeypatch.setattr(workers, "process_agreement_draft_reconciliation", lambda: {})
     monkeypatch.setattr(workers, "poll_completed_services", fail_completed)
     monkeypatch.setattr(
         workers, "sync_google_reviews_if_due", lambda _config: {"status": "disabled"}

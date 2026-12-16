@@ -17,6 +17,10 @@ AGREEMENTS_ENDPOINT = (
 )
 
 
+class AgreementRelayUnavailable(RuntimeError):
+    pass
+
+
 def forward_customer_created(payload: dict[str, Any]) -> None:
     if payload.get("event") != "customer.created":
         raise ValueError("Only customer-created events may be forwarded")
@@ -26,13 +30,14 @@ def forward_customer_created(payload: dict[str, Any]) -> None:
     _post(payload, AGREEMENTS_ENDPOINT)
 
 
-def reconcile_agreement_drafts() -> None:
+def reconcile_agreement_drafts() -> bool:
     if os.getenv("AGREEMENTS_DRAFT_RELAY_ENABLED", "").strip().lower() != "true":
-        return
+        return False
     _post(
         {"event": "drafts.reconcile", "timestamp": datetime.now(UTC).isoformat()},
         AGREEMENTS_ENDPOINT.replace("/api/webhooks/poolbrain", "/api/poolbrain/reconcile"),
     )
+    return True
 
 
 def _post(payload: dict[str, Any], endpoint: str) -> None:
@@ -50,7 +55,13 @@ def _post(payload: dict[str, Any], endpoint: str) -> None:
             allow_redirects=False,
         )
     except requests.RequestException:
-        raise RuntimeError("Agreement draft relay could not reach the agreement app") from None
+        raise AgreementRelayUnavailable(
+            "Agreement draft relay could not reach the agreement app"
+        ) from None
+    if response.status_code in {408, 429} or response.status_code >= 500:
+        raise AgreementRelayUnavailable(
+            f"Agreement draft relay returned HTTP {response.status_code}"
+        )
     if response.status_code != 200:
         raise RuntimeError(f"Agreement draft relay returned HTTP {response.status_code}")
     try:
