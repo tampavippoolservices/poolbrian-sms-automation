@@ -46,6 +46,7 @@ def test_completed_poll_skips_processed_jobs_and_defers_after_rate_limit(monkeyp
     state = {"completed_service_baseline_v2": "complete"}
     looked_up = []
     created = []
+    recovered = []
     rate_limit = PoolBrainRateLimited("600")
 
     def find_customer(customer_id):
@@ -71,6 +72,15 @@ def test_completed_poll_skips_processed_jobs_and_defers_after_rate_limit(monkeyp
         return {"created": True}
 
     monkeypatch.setattr(workers, "create_completed_service_workflow", create_workflow)
+
+    def recover_sms(**values):
+        source_id = values["source_job_id"]
+        if source_id != 4 or source_id in recovered:
+            return False
+        recovered.append(source_id)
+        return True
+
+    monkeypatch.setattr(workers, "enqueue_completed_service_from_recent_delivery", recover_sms)
     config = cast(AppConfig, SimpleNamespace(
         BUSINESS_TIMEZONE="America/New_York",
         REVIEW_SMS_DELAY_HOURS=3,
@@ -85,10 +95,17 @@ def test_completed_poll_skips_processed_jobs_and_defers_after_rate_limit(monkeyp
         "created": 2,
         "skipped": 1,
         "failed": 0,
+        "sms_recovered": 1,
+        "contacts_deferred": 2,
     }
-    assert workers.poll_completed_services(config)["created"] == 0
+    monkeypatch.setattr(workers, "processed_job_ids", lambda ids: {1, 2, 3} & ids)
+    second_poll = workers.poll_completed_services(config)
+    assert second_poll["created"] == 0
+    assert second_poll["sms_recovered"] == 0
+    assert second_poll["contacts_deferred"] == 2
     assert looked_up == [20, 30]
     assert created == [2, 3]
+    assert recovered == [4]
 
 
 def test_general_worker_excludes_website_leads(monkeypatch) -> None:

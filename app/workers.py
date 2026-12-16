@@ -23,8 +23,10 @@ from app.messages import render_message
 from app.repositories.backfill import campaigns_missing_contacts, update_campaign_contacts
 from app.repositories.bounces import known_recent_email_destinations, record_permanent_bounce
 from app.repositories.campaigns import (
+    RECENT_SERVICE_DELIVERY,
     create_completed_service_workflow,
     create_poolbrain_alert_jobs,
+    enqueue_completed_service_from_recent_delivery,
 )
 from app.repositories.events import (
     claim_inbound_events,
@@ -62,6 +64,7 @@ from app.time_utils import utc_now, within_local_hours
 
 logger = logging.getLogger(__name__)
 COMPLETED_SERVICE_COOLDOWN = "poolbrain_completed_services_retry_at"
+COMPLETED_SERVICE_ROUTE_COOLDOWN = "poolbrain_completed_service_route_retry_at"
 
 
 def worker_id() -> str:
@@ -98,7 +101,7 @@ def poll_completed_services(config: AppConfig) -> dict[str, int | str]:
         result = {"status": "baseline_required", "created": 0, "skipped": 0}
         heartbeat_succeeded(name, result)
         return result
-    retry_at = get_state(COMPLETED_SERVICE_COOLDOWN)
+    retry_at = get_state(COMPLETED_SERVICE_ROUTE_COOLDOWN)
     if retry_at and int(retry_at) > utc_now().timestamp():
         result = {"status": "rate_limited", "retry_at": int(retry_at), "created": 0, "skipped": 0}
         heartbeat_succeeded(name, result)
@@ -109,6 +112,8 @@ def poll_completed_services(config: AppConfig) -> dict[str, int | str]:
     created = 0
     skipped = 0
     failed = 0
+    sms_recovered = 0
+    contacts_deferred = 0
     try:
         jobs = client.recent_completed_jobs(
             timezone_name=config.BUSINESS_TIMEZONE,
@@ -122,16 +127,27 @@ def poll_completed_services(config: AppConfig) -> dict[str, int | str]:
             {record_id for record_id, _ in records if record_id is not None}
         )
         customers: dict[int, dict[str, Any] | None] = {}
+        customer_retry_at = int(get_state(COMPLETED_SERVICE_COOLDOWN) or 0)
+        if customer_retry_at <= utc_now().timestamp():
+            customer_retry_at = 0
+        seen: set[int] = set()
         for record_id, customer_id in records:
-            if record_id is None or customer_id is None or record_id in already_processed:
+            if (
+                record_id is None
+                or customer_id is None
+                or record_id in already_processed
+                or record_id in seen
+            ):
                 skipped += 1
                 continue
+            seen.add(record_id)
             try:
-                if customer_id not in customers:
+                if customer_id not in customers and not customer_retry_at:
                     customers[customer_id] = client.customer(customer_id)
-                customer = customers[customer_id]
-            except PoolBrainRateLimited:
-                raise
+            except PoolBrainRateLimited as exc:
+                customer_retry_at = int(exc.retry_at.timestamp()) + 1
+                set_state(COMPLETED_SERVICE_COOLDOWN, str(customer_retry_at))
+                logger.warning("PoolBrain rate limited completed-service customer lookups")
             except Exception:
                 failed += 1
                 logger.exception(
@@ -139,7 +155,16 @@ def poll_completed_services(config: AppConfig) -> dict[str, int | str]:
                     extra={"event": "customer_lookup_failed", "external_id": record_id},
                 )
                 continue
-            already_processed.add(record_id)
+            if customer_id not in customers:
+                contacts_deferred += 1
+                sms_recovered += enqueue_completed_service_from_recent_delivery(
+                    source_job_id=record_id,
+                    customer_id=customer_id,
+                    now=utc_now(),
+                    max_attempts=config.MESSAGE_MAX_ATTEMPTS,
+                )
+                continue
+            customer = customers[customer_id]
             if not customer:
                 set_processed_job_outcome(record_id, customer_id, "customer_not_found")
                 skipped += 1
@@ -167,11 +192,18 @@ def poll_completed_services(config: AppConfig) -> dict[str, int | str]:
             else:
                 skipped += 1
         result = {"status": "complete", "created": created, "skipped": skipped, "failed": failed}
+        if customer_retry_at:
+            result.update(
+                status="rate_limited",
+                retry_at=customer_retry_at,
+                sms_recovered=sms_recovered,
+                contacts_deferred=contacts_deferred,
+            )
         heartbeat_succeeded(name, result)
         return result
     except PoolBrainRateLimited as exc:
         retry_timestamp = int(exc.retry_at.timestamp()) + 1
-        set_state(COMPLETED_SERVICE_COOLDOWN, str(retry_timestamp))
+        set_state(COMPLETED_SERVICE_ROUTE_COOLDOWN, str(retry_timestamp))
         result = {
             "status": "rate_limited",
             "retry_at": retry_timestamp,
@@ -179,7 +211,7 @@ def poll_completed_services(config: AppConfig) -> dict[str, int | str]:
             "skipped": skipped,
             "failed": failed,
         }
-        logger.warning("Completed-service polling deferred after PoolBrain rate limit")
+        logger.warning("Completed-service route lookup deferred after PoolBrain rate limit")
         heartbeat_succeeded(name, result)
         return result
     except Exception as exc:
@@ -834,6 +866,8 @@ def _update_source_outcome(
     data = dict(job.get("template_data") or {})
     kind = str(job["message_kind"])
     if kind == "completed_service_sms":
+        if data.get("contact_source") == RECENT_SERVICE_DELIVERY:
+            return
         source_job_id = _positive_int(data.get("source_job_id"))
         if source_job_id:
             set_processed_job_outcome(

@@ -11,7 +11,11 @@ from app import create_app, workers
 from app.config import AppConfig
 from app.db import transaction
 from app.domain.jobs import provider_status_rank
-from app.repositories.campaigns import create_completed_service_workflow
+from app.repositories.campaigns import (
+    RECENT_SERVICE_DELIVERY,
+    create_completed_service_workflow,
+    enqueue_completed_service_from_recent_delivery,
+)
 from app.repositories.events import claim_inbound_events, store_inbound_event
 from app.repositories.google_reviews import expire_google_review_cache, import_google_review
 from app.repositories.jobs import (
@@ -275,6 +279,64 @@ def test_completed_workflow_is_idempotent_and_schedules_all_channels() -> None:
     }
     assert jobs["next_day_review_email"]["scheduled_at"] == datetime(2026, 8, 21, 14, 0, tzinfo=UTC)
     assert jobs["saturday_review_email"]["scheduled_at"] == datetime(2026, 8, 22, 14, 0, tzinfo=UTC)
+
+
+def test_weekly_service_text_continues_during_customer_lookup_outage() -> None:
+    now = utc_now()
+    phone = "+18135550110"
+    common = {
+        "customer_id": 505,
+        "customer_name": "Pool Customer",
+        "phone_e164": phone,
+        "email_normalized": "weekly@example.com",
+        "timezone_name": "America/New_York",
+        "sms_delay_hours": 3,
+        "email_hour": 10,
+        "suppression_days": 120,
+        "max_attempts": 5,
+    }
+    last_week = now - timedelta(days=7)
+    assert create_completed_service_workflow(source_job_id=9050, now=last_week, **common)[
+        "campaign_created"
+    ]
+    with transaction() as connection:
+        connection.execute(
+            text("""
+                UPDATE message_jobs
+                SET status = 'delivered', provider = 'twilio', delivered_at = :delivered
+                WHERE idempotency_key = 'completed-service:9050'
+            """),
+            {"delivered": last_week},
+        )
+
+    def fallback(record_id: int, as_of: datetime = now) -> bool:
+        return enqueue_completed_service_from_recent_delivery(
+            source_job_id=record_id, customer_id=505, now=as_of, max_attempts=5
+        )
+
+    assert not fallback(9050)
+    assert fallback(9051)
+    assert not fallback(9051)
+    with transaction() as connection:
+        row = connection.execute(
+            text("SELECT * FROM message_jobs WHERE idempotency_key = 'completed-service:9051'")
+        ).mappings().one()
+        assert row["destination_normalized"] == phone
+        assert row["template_data"]["contact_source"] == RECENT_SERVICE_DELIVERY
+        assert row["campaign_id"] is None
+    workers._update_source_outcome(dict(row), "message_accepted", "SMweekly")
+    assert processed_job_ids({9050, 9051}) == {9050}
+
+    assert not create_completed_service_workflow(source_job_id=9051, now=now, **common)[
+        "campaign_created"
+    ]
+    with transaction() as connection:
+        assert connection.execute(
+            text("SELECT COUNT(*) FROM message_jobs WHERE message_kind = 'completed_service_sms'")
+        ).scalar_one() == 2
+    assert not fallback(9052, now + timedelta(days=30))
+    save_preference("sms", phone, True, "test", "stop")
+    assert not fallback(9052)
 
 
 def test_review_campaign_is_suppressed_for_shared_email_across_customers() -> None:
