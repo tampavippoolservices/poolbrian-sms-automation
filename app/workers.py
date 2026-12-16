@@ -29,6 +29,7 @@ from app.repositories.campaigns import (
 from app.repositories.events import (
     claim_inbound_events,
     complete_inbound_event,
+    defer_rate_limited_inbound_event,
     fail_inbound_event,
     recover_stale_events,
 )
@@ -46,16 +47,17 @@ from app.repositories.jobs import (
 )
 from app.repositories.outcomes import set_processed_alert_outcome, set_processed_job_outcome
 from app.repositories.preferences import is_suppressed
-from app.repositories.state import baseline_completed_jobs, get_state
+from app.repositories.state import baseline_completed_jobs, get_state, processed_job_ids, set_state
 from app.repositories.unsubscribe import get_or_create_unsubscribe_token
 from app.services.agreements import forward_customer_created, reconcile_agreement_drafts
 from app.services.google import GoogleBusinessClient
 from app.services.microsoft import MicrosoftApiError, MicrosoftGraphClient
-from app.services.poolbrain import PoolBrainClient, PoolBrainCreatePending
+from app.services.poolbrain import PoolBrainClient, PoolBrainCreatePending, PoolBrainRateLimited
 from app.services.twilio import SmsSendError, TwilioSmsClient
 from app.time_utils import utc_now, within_local_hours
 
 logger = logging.getLogger(__name__)
+COMPLETED_SERVICE_COOLDOWN = "poolbrain_completed_services_retry_at"
 
 
 def worker_id() -> str:
@@ -92,6 +94,11 @@ def poll_completed_services(config: AppConfig) -> dict[str, int | str]:
         result = {"status": "baseline_required", "created": 0, "skipped": 0}
         heartbeat_succeeded(name, result)
         return result
+    retry_at = get_state(COMPLETED_SERVICE_COOLDOWN)
+    if retry_at and int(retry_at) > utc_now().timestamp():
+        result = {"status": "rate_limited", "retry_at": int(retry_at), "created": 0, "skipped": 0}
+        heartbeat_succeeded(name, result)
+        return result
 
     client = PoolBrainClient()
     lookback_days = _integer_environment("POOLBRAIN_COMPLETED_JOB_LOOKBACK_DAYS", 2, 1, 30)
@@ -103,14 +110,24 @@ def poll_completed_services(config: AppConfig) -> dict[str, int | str]:
             timezone_name=config.BUSINESS_TIMEZONE,
             lookback_days=lookback_days,
         )
-        for job in jobs:
-            record_id = _positive_int(job.get("RecordID"))
-            customer_id = _positive_int(job.get("CustomerId"))
-            if record_id is None or customer_id is None:
+        records = [
+            (_positive_int(job.get("RecordID")), _positive_int(job.get("CustomerId")))
+            for job in jobs
+        ]
+        already_processed = processed_job_ids(
+            {record_id for record_id, _ in records if record_id is not None}
+        )
+        customers: dict[int, dict[str, Any] | None] = {}
+        for record_id, customer_id in records:
+            if record_id is None or customer_id is None or record_id in already_processed:
                 skipped += 1
                 continue
             try:
-                customer = client.customer(customer_id)
+                if customer_id not in customers:
+                    customers[customer_id] = client.customer(customer_id)
+                customer = customers[customer_id]
+            except PoolBrainRateLimited:
+                raise
             except Exception:
                 failed += 1
                 logger.exception(
@@ -118,6 +135,7 @@ def poll_completed_services(config: AppConfig) -> dict[str, int | str]:
                     extra={"event": "customer_lookup_failed", "external_id": record_id},
                 )
                 continue
+            already_processed.add(record_id)
             if not customer:
                 set_processed_job_outcome(record_id, customer_id, "customer_not_found")
                 skipped += 1
@@ -147,6 +165,19 @@ def poll_completed_services(config: AppConfig) -> dict[str, int | str]:
         result = {"status": "complete", "created": created, "skipped": skipped, "failed": failed}
         heartbeat_succeeded(name, result)
         return result
+    except PoolBrainRateLimited as exc:
+        retry_timestamp = int(exc.retry_at.timestamp()) + 1
+        set_state(COMPLETED_SERVICE_COOLDOWN, str(retry_timestamp))
+        result = {
+            "status": "rate_limited",
+            "retry_at": retry_timestamp,
+            "created": created,
+            "skipped": skipped,
+            "failed": failed,
+        }
+        logger.warning("Completed-service polling deferred after PoolBrain rate limit")
+        heartbeat_succeeded(name, result)
+        return result
     except Exception as exc:
         heartbeat_failed(name, str(exc))
         raise
@@ -164,6 +195,7 @@ def process_inbound_events(config: AppConfig, *, limit: int = 50) -> dict[str, i
     )
     completed = 0
     failed = 0
+    rate_limited = 0
     client = PoolBrainClient()
     for event in claimed:
         try:
@@ -171,6 +203,11 @@ def process_inbound_events(config: AppConfig, *, limit: int = 50) -> dict[str, i
                 _process_poolbrain_event(event, client, config)
             complete_inbound_event(int(event["id"]), current_worker)
             completed += 1
+        except PoolBrainRateLimited as exc:
+            defer_rate_limited_inbound_event(
+                int(event["id"]), current_worker, str(exc), exc.retry_at
+            )
+            rate_limited += 1
         except Exception as exc:
             failed += 1
             fail_inbound_event(
@@ -184,6 +221,8 @@ def process_inbound_events(config: AppConfig, *, limit: int = 50) -> dict[str, i
                 extra={"event": "inbound_event_failed", "external_id": event["external_id"]},
             )
     result = {"claimed": len(claimed), "completed": completed, "failed": failed}
+    if rate_limited:
+        result["rate_limited"] = rate_limited
     heartbeat_succeeded(name, result)
     return result
 
@@ -602,10 +641,10 @@ def process_all(config: AppConfig) -> dict[str, Any]:
     errors: dict[str, str] = {}
     steps = (
         ("recovery", recover_stale_work),
-        ("agreement_drafts", reconcile_agreement_drafts),
-        ("completed_services", lambda: poll_completed_services(config)),
         ("inbound_events", lambda: process_inbound_events(config)),
         ("messages", lambda: process_due_messages(config)),
+        ("completed_services", lambda: poll_completed_services(config)),
+        ("agreement_drafts", reconcile_agreement_drafts),
         ("google_reviews", lambda: sync_google_reviews_if_due(config)),
     )
     for step_name, step in steps:
