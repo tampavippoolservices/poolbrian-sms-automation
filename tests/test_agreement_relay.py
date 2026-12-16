@@ -109,7 +109,7 @@ def test_worker_retries_relay_failure_and_continues_other_events(monkeypatch, co
 
 
 def test_scheduled_reconciliation_uses_fixed_endpoint_and_fresh_signature(configured):
-    agreements.reconcile_agreement_drafts()
+    assert agreements.reconcile_agreement_drafts() is True
     args, kwargs = configured.call_args
     assert args[0].endswith("/api/poolbrain/reconcile")
     assert json.loads(kwargs["data"])["event"] == "drafts.reconcile"
@@ -118,5 +118,32 @@ def test_scheduled_reconciliation_uses_fixed_endpoint_and_fresh_signature(config
 
 def test_reconciliation_disabled_does_not_contact_app(configured, monkeypatch):
     monkeypatch.delenv("AGREEMENTS_DRAFT_RELAY_ENABLED")
-    agreements.reconcile_agreement_drafts()
+    assert agreements.reconcile_agreement_drafts() is False
     configured.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [502, 401])
+def test_scheduled_worker_records_agreement_outage_with_its_own_status(
+    configured, monkeypatch, code
+):
+    configured.return_value.status_code = code
+    monkeypatch.setattr(workers, "heartbeat_started", Mock())
+    failed = Mock()
+    monkeypatch.setattr(workers, "heartbeat_failed", failed)
+    monkeypatch.setattr(workers, "recover_stale_work", lambda: {})
+    for name in (
+        "process_inbound_events", "process_due_messages", "poll_completed_services",
+        "sync_google_reviews_if_due",
+    ):
+        monkeypatch.setattr(workers, name, lambda _: {})
+
+    result = workers.process_all(Mock())
+
+    reason = f"Agreement draft relay returned HTTP {code}"
+    failed.assert_called_once_with("agreement_drafts", reason)
+    if code == 502:
+        assert result["success"] is True
+        assert result["agreement_drafts"] == {"status": "deferred", "reason": reason}
+    else:
+        assert result["success"] is False
+        assert result["errors"] == {"agreement_drafts": "RuntimeError"}

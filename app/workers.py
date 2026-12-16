@@ -49,7 +49,11 @@ from app.repositories.outcomes import set_processed_alert_outcome, set_processed
 from app.repositories.preferences import is_suppressed
 from app.repositories.state import baseline_completed_jobs, get_state, processed_job_ids, set_state
 from app.repositories.unsubscribe import get_or_create_unsubscribe_token
-from app.services.agreements import forward_customer_created, reconcile_agreement_drafts
+from app.services.agreements import (
+    AgreementRelayUnavailable,
+    forward_customer_created,
+    reconcile_agreement_drafts,
+)
 from app.services.google import GoogleBusinessClient
 from app.services.microsoft import MicrosoftApiError, MicrosoftGraphClient
 from app.services.poolbrain import PoolBrainClient, PoolBrainCreatePending, PoolBrainRateLimited
@@ -636,6 +640,23 @@ def backfill_campaign_contacts(config: AppConfig, *, limit: int = 50) -> dict[st
     return result
 
 
+def process_agreement_draft_reconciliation() -> dict[str, str]:
+    name = "agreement_drafts"
+    heartbeat_started(name)
+    try:
+        reconciled = reconcile_agreement_drafts()
+    except AgreementRelayUnavailable as exc:
+        heartbeat_failed(name, str(exc))
+        logger.warning("Agreement draft reconciliation deferred: %s", exc)
+        return {"status": "deferred", "reason": str(exc)}
+    except Exception as exc:
+        heartbeat_failed(name, str(exc))
+        raise
+    result = {"status": "complete" if reconciled else "disabled"}
+    heartbeat_succeeded(name, result)
+    return result
+
+
 def process_all(config: AppConfig) -> dict[str, Any]:
     results: dict[str, Any] = {}
     errors: dict[str, str] = {}
@@ -644,7 +665,7 @@ def process_all(config: AppConfig) -> dict[str, Any]:
         ("inbound_events", lambda: process_inbound_events(config)),
         ("messages", lambda: process_due_messages(config)),
         ("completed_services", lambda: poll_completed_services(config)),
-        ("agreement_drafts", reconcile_agreement_drafts),
+        ("agreement_drafts", process_agreement_draft_reconciliation),
         ("google_reviews", lambda: sync_google_reviews_if_due(config)),
     )
     for step_name, step in steps:
