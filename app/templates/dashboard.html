@@ -140,7 +140,7 @@
             <td>{{ row.channel }}</td>
             <td>{{ row.message_kind }}</td>
             <td>{{ row.destination_masked }}</td>
-            <td><span class="status-badge status-badge--{{ row.status|lower|replace('_', '-') }}">{{ row.status|replace('_', ' ') }}</span>{% if row.last_error_code %}<br><small class="text-warning">{{ row.last_error_code }}</small>{% endif %}</td>
+            <td><span class="status-badge status-badge--{{ row.status|lower|replace('_', '-') }}">{{ row.status|replace('_', ' ') }}</span>{% if row.last_error_code %}<br><small class="text-warning">{% if row.last_error_code == "outlook_reconnect_required" %}<a href="{{ url_for('microsoft.outlook_connect') }}">Reconnect Outlook</a>{% else %}{{ row.last_error_code }}{% endif %}</small>{% endif %}</td>
             <td>{{ row.provider_status or "—" }}</td>
             <td>{{ row.attempt_count }}</td>
             <td>{{ format_time(row.scheduled_at) }}</td>
