@@ -104,6 +104,38 @@ def get_refresh_token(provider: str) -> str | None:
     return decrypt_secret(str(encrypted)) if encrypted else None
 
 
+def rotate_refresh_token(provider: str, *, previous_token: str, replacement_token: str) -> None:
+    """Replace the credential only if another worker or sign-in has not updated it."""
+    if previous_token == replacement_token:
+        return
+    with transaction() as connection:
+        stored = connection.execute(
+            text(
+                """
+                SELECT encrypted_refresh_token
+                FROM oauth_credentials WHERE provider = :provider
+                """
+            ),
+            {"provider": provider},
+        ).scalar_one_or_none()
+        if not stored or not secrets.compare_digest(decrypt_secret(str(stored)), previous_token):
+            return
+        connection.execute(
+            text(
+                """
+                UPDATE oauth_credentials
+                SET encrypted_refresh_token = :replacement, updated_at = NOW()
+                WHERE provider = :provider AND encrypted_refresh_token = :stored
+                """
+            ),
+            {
+                "provider": provider,
+                "stored": stored,
+                "replacement": encrypt_secret(replacement_token),
+            },
+        )
+
+
 def prune_oauth_states() -> int:
     with transaction() as connection:
         result = connection.execute(

@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlencode
 
 from requests import RequestException
 
-from app.repositories.oauth import get_refresh_token
+from app.repositories.oauth import get_refresh_token, rotate_refresh_token
 from app.services.http import resilient_session
 
 MICROSOFT_SCOPES = "openid profile email offline_access Mail.Send Mail.ReadWrite"
+OUTLOOK_RECONNECT_CODE = "outlook_reconnect_required"
+OUTLOOK_RECONNECT_MESSAGE = "Outlook authorization expired or is missing. Reconnect Outlook."
 
 
 class MicrosoftApiError(RuntimeError):
@@ -108,7 +111,7 @@ class MicrosoftGraphClient:
             return self._access_token
         refresh_token = get_refresh_token("microsoft")
         if not refresh_token:
-            raise MicrosoftApiError("Microsoft Outlook is not connected")
+            raise MicrosoftApiError(OUTLOOK_RECONNECT_MESSAGE, code=OUTLOOK_RECONNECT_CODE)
         response = self.session.post(
             self.token_url,
             data={
@@ -120,11 +123,29 @@ class MicrosoftGraphClient:
             },
             timeout=(3.05, 15),
         )
-        self._raise(response)
-        token = response.json().get("access_token")
-        if not token:
+        try:
+            self._raise(response)
+        except MicrosoftApiError as exc:
+            if exc.code in {"invalid_grant", "interaction_required", "consent_required"}:
+                raise MicrosoftApiError(
+                    OUTLOOK_RECONNECT_MESSAGE, code=OUTLOOK_RECONNECT_CODE
+                ) from exc
+            raise
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise MicrosoftApiError("Microsoft token response is invalid") from exc
+        if not isinstance(payload, dict):
+            raise MicrosoftApiError("Microsoft token response is invalid")
+        token = payload.get("access_token")
+        if not isinstance(token, str) or not token:
             raise MicrosoftApiError("Microsoft did not return an access token")
-        self._access_token = str(token)
+        replacement = payload.get("refresh_token")
+        if isinstance(replacement, str) and replacement and replacement != refresh_token:
+            rotate_refresh_token(
+                "microsoft", previous_token=refresh_token, replacement_token=replacement
+            )
+        self._access_token = token
         return self._access_token
 
     def current_user(self, access_token: str) -> dict[str, Any]:
@@ -192,7 +213,7 @@ class MicrosoftGraphClient:
             ) from exc
         self._raise(response)
         draft = response.json()
-        draft_id = draft.get("id")
+        draft_id = draft.get("id") if isinstance(draft, dict) else None
         if not draft_id:
             raise MicrosoftApiError("Microsoft did not return a draft message ID")
         try:
@@ -253,17 +274,21 @@ class MicrosoftGraphClient:
         retryable = response.status_code in {408, 409, 425, 429} or response.status_code >= 500
         try:
             payload = response.json()
-            error = payload.get("error", {})
-            code = str(error.get("code") or response.status_code)
-            message = str(error.get("message") or response.text)
         except ValueError:
-            code = str(response.status_code)
-            message = response.text
+            payload = None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        provider_code = error.get("code") if isinstance(error, dict) else error
+        code = (
+            provider_code
+            if isinstance(provider_code, str)
+            and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", provider_code)
+            else str(response.status_code)
+        )
         uncertain = mutation_uncertain and (
             response.status_code in {408, 409, 425} or response.status_code >= 500
         )
         raise MicrosoftApiError(
-            message[:1000],
+            f"Microsoft returned HTTP {response.status_code} ({code})",
             retryable=retryable and not uncertain,
             code=code,
             uncertain=uncertain,

@@ -3,10 +3,17 @@ from __future__ import annotations
 import os
 
 from flask import Blueprint, abort, current_app, redirect, render_template, request, session
+from requests import RequestException
 
 from app.repositories.oauth import consume_oauth_state, create_oauth_state, save_refresh_token
 from app.security import admin_identity, csrf_token, require_admin, validate_csrf
-from app.services.microsoft import MICROSOFT_SCOPES, MicrosoftGraphClient
+from app.services.microsoft import (
+    MICROSOFT_SCOPES,
+    OUTLOOK_RECONNECT_CODE,
+    OUTLOOK_RECONNECT_MESSAGE,
+    MicrosoftApiError,
+    MicrosoftGraphClient,
+)
 
 microsoft_bp = Blueprint("microsoft", __name__)
 ADMIN_SCOPES = "openid profile email User.Read"
@@ -115,7 +122,19 @@ def outlook_callback():
 @require_admin
 def outlook_test_connection():
     client = MicrosoftGraphClient()
-    user = client.current_user(client.access_token())
+    try:
+        user = client.current_user(client.access_token())
+    except MicrosoftApiError as exc:
+        if exc.code == OUTLOOK_RECONNECT_CODE:
+            return {
+                "connected": False,
+                "error": OUTLOOK_RECONNECT_CODE,
+                "message": OUTLOOK_RECONNECT_MESSAGE,
+                "reconnect_url": "/microsoft/connect",
+            }, 409
+        return {"connected": False, "message": "Microsoft Outlook is unavailable."}, 502
+    except RequestException:
+        return {"connected": False, "message": "Microsoft Outlook is unavailable."}, 502
     return {
         "connected": True,
         "mailbox": user.get("mail") or user.get("userPrincipalName"),

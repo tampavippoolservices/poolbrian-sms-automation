@@ -4,7 +4,7 @@ import pytest
 import responses
 
 from app.services.google import GoogleBusinessClient
-from app.services.microsoft import MicrosoftApiError, MicrosoftGraphClient
+from app.services.microsoft import OUTLOOK_RECONNECT_CODE, MicrosoftApiError, MicrosoftGraphClient
 from app.services.twilio import SmsSendError
 
 
@@ -113,6 +113,42 @@ def test_microsoft_ambiguous_send_failure_is_not_retryable(monkeypatch) -> None:
 
     assert captured.value.uncertain is True
     assert captured.value.retryable is False
+
+
+@responses.activate
+def test_microsoft_reports_expired_outlook_authorization(monkeypatch) -> None:
+    monkeypatch.setattr("app.services.microsoft.get_refresh_token", lambda _: "old-refresh")
+    client = MicrosoftGraphClient()
+    responses.post(
+        client.token_url,
+        json={"error": "invalid_grant", "error_description": "AADSTS700082: expired token"},
+        status=400,
+    )
+    with pytest.raises(MicrosoftApiError, match="Reconnect Outlook") as captured:
+        client.access_token()
+    assert captured.value.code == OUTLOOK_RECONNECT_CODE
+    assert not captured.value.retryable
+
+
+@responses.activate
+def test_microsoft_persists_the_replacement_refresh_token(monkeypatch) -> None:
+    saved = []
+    monkeypatch.setattr("app.services.microsoft.get_refresh_token", lambda _: "old-refresh")
+    monkeypatch.setattr(
+        "app.services.microsoft.rotate_refresh_token",
+        lambda provider, **values: saved.append((provider, values)),
+    )
+    client = MicrosoftGraphClient()
+    responses.post(
+        client.token_url,
+        json={"access_token": "access", "refresh_token": "new-refresh"},
+        status=200,
+    )
+    assert client.access_token() == "access"
+    assert client.access_token() == "access"
+    assert saved == [
+        ("microsoft", {"previous_token": "old-refresh", "replacement_token": "new-refresh"})
+    ]
 
 
 def test_uncertain_sms_error_is_explicit() -> None:
