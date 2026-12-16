@@ -8,7 +8,81 @@ from typing import Any
 from sqlalchemy import text
 
 from app.db import transaction
+from app.domain.contact import InvalidContact, normalize_us_phone
 from app.domain.reviews import review_message_schedule
+
+RECENT_SERVICE_DELIVERY = "recent_service_delivery"
+
+
+def enqueue_completed_service_from_recent_delivery(
+    *,
+    source_job_id: int,
+    customer_id: int,
+    now: datetime,
+    max_attempts: int,
+) -> bool:
+    with transaction() as connection:
+        connection.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {"key": f"completed-job:{source_job_id}"},
+        )
+        key = f"completed-service:{source_job_id}"
+        contact = connection.execute(
+            text(
+                """
+                SELECT sms.destination_normalized, sms.template_data->>'customer_name' AS name
+                FROM (
+                    SELECT destination_normalized, template_data, delivered_at, status, provider
+                    FROM message_jobs
+                    WHERE customer_id = :customer_id
+                      AND message_kind = 'completed_service_sms'
+                      AND template_data->>'contact_source' IS DISTINCT FROM :fallback_source
+                    ORDER BY id DESC
+                    LIMIT 1
+                ) AS sms
+                WHERE sms.status = 'delivered' AND sms.provider = 'twilio'
+                  AND sms.delivered_at >= CAST(:now AS TIMESTAMPTZ) - INTERVAL '30 days'
+                  AND NOT EXISTS (SELECT 1 FROM processed_jobs WHERE record_id = :source_job_id)
+                  AND NOT EXISTS (SELECT 1 FROM message_jobs WHERE idempotency_key = :key)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM communication_preferences
+                      WHERE channel = 'sms' AND suppressed
+                        AND destination_normalized = sms.destination_normalized
+                  )
+                """
+            ),
+            {
+                "customer_id": customer_id,
+                "source_job_id": source_job_id,
+                "key": key,
+                "now": now,
+                "fallback_source": RECENT_SERVICE_DELIVERY,
+            },
+        ).first()
+        if not contact:
+            return False
+        try:
+            destination = normalize_us_phone(contact.destination_normalized or "")
+        except InvalidContact:
+            return False
+        # Leave the source available for the normal review workflow once PoolBrain recovers.
+        return _insert_message_job(
+            connection,
+            idempotency_key=key,
+            campaign_id=None,
+            customer_id=customer_id,
+            channel="sms",
+            message_kind="completed_service_sms",
+            destination=destination,
+            template_key="completed_service_sms",
+            template_data={
+                "customer_name": contact.name,
+                "source_job_id": source_job_id,
+                "contact_source": RECENT_SERVICE_DELIVERY,
+            },
+            scheduled_at=now,
+            max_attempts=max_attempts,
+        ) is not None
 
 
 def create_completed_service_workflow(
@@ -39,13 +113,20 @@ def create_completed_service_workflow(
         inserted_job = connection.execute(
             text(
                 """
-                INSERT INTO processed_jobs (record_id, customer_id, status)
-                VALUES (:source_job_id, :customer_id, 'queued')
+                INSERT INTO processed_jobs (record_id, customer_id, status, twilio_message_sid)
+                SELECT :source_job_id, :customer_id, COALESCE(sms.status, 'queued'),
+                    sms.provider_message_id
+                FROM (VALUES (:sms_key)) AS pending(idempotency_key)
+                LEFT JOIN message_jobs AS sms USING (idempotency_key)
                 ON CONFLICT (record_id) DO NOTHING
                 RETURNING record_id
                 """
             ),
-            {"source_job_id": source_job_id, "customer_id": customer_id},
+            {
+                "source_job_id": source_job_id,
+                "customer_id": customer_id,
+                "sms_key": f"completed-service:{source_job_id}",
+            },
         ).first()
         if not inserted_job:
             return {"created": False, "reason": "already_processed"}
