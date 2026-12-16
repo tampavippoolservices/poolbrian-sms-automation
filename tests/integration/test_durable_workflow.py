@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from requests.exceptions import RetryError
 from sqlalchemy import text
 
 from app import create_app, workers
@@ -76,6 +77,7 @@ def test_rate_limited_alert_defers_without_spending_its_attempt_budget(monkeypat
 
 
 @pytest.mark.parametrize("legacy_envelope", [False, True])
+@pytest.mark.parametrize("active_status", ["Open", "Confirm"])
 @pytest.mark.parametrize(
     ("alert_name", "alert_type", "message_kind"),
     [
@@ -85,7 +87,7 @@ def test_rate_limited_alert_defers_without_spending_its_attempt_budget(monkeypat
     ],
 )
 def test_signed_alert_queues_each_eligible_channel_once(
-    monkeypatch, legacy_envelope, alert_name, alert_type, message_kind
+    monkeypatch, legacy_envelope, active_status, alert_name, alert_type, message_kind
 ) -> None:
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("OUTLOOK_SEND_ENABLED", "true")
@@ -116,7 +118,7 @@ def test_signed_alert_queues_each_eligible_channel_once(
                     {"AlertName": alert_name, "alertId": 400 + customer, "status": "Closed"},
                 ],
                 "CustomAlert": [
-                    {"AlertName": name, "alertId": 500 + customer, "status": "Open"},
+                    {"AlertName": name, "alertId": 500 + customer, "status": active_status},
                 ],
             }],
         }
@@ -337,6 +339,88 @@ def test_weekly_service_text_continues_during_customer_lookup_outage() -> None:
     assert not fallback(9052, now + timedelta(days=30))
     save_preference("sms", phone, True, "test", "stop")
     assert not fallback(9052)
+
+
+@pytest.mark.parametrize("temporary_error", ["rate_limit", "upstream_unavailable"])
+def test_active_alert_texts_are_independent_of_completion_and_email(
+    monkeypatch, temporary_error
+) -> None:
+    now = utc_now()
+    phone = "+18135550110"
+    email = "weekly@example.com"
+    common = {
+        "customer_id": 505,
+        "customer_name": "Pool Customer",
+        "phone_e164": phone,
+        "email_normalized": email,
+        "timezone_name": "America/New_York",
+        "sms_delay_hours": 3,
+        "email_hour": 10,
+        "suppression_days": 120,
+        "max_attempts": 5,
+    }
+    last_week = now - timedelta(days=7)
+    create_completed_service_workflow(source_job_id=9050, now=last_week, **common)
+    with transaction() as connection:
+        connection.execute(
+            text("""
+                UPDATE message_jobs SET status='delivered', provider='twilio', delivered_at=:at
+                WHERE idempotency_key = 'completed-service:9050'
+            """),
+            {"at": last_week},
+        )
+    assert enqueue_completed_service_from_recent_delivery(
+        source_job_id=9051, customer_id=505, now=now, max_attempts=5
+    )
+
+    payload = {"event": "alert.triggered", "data": [{
+        "JobID": 9051,
+        "CustomerID": 505,
+        "AlertCategories": [{"IssueReport": [
+            {"AlertName": "Water Level Low", "alertId": 1, "status": "Confirm"},
+            {"AlertName": "No Access", "alertId": 2, "status": "Confirm"},
+            {"AlertName": "Dog out", "alertId": 3, "status": "Confirm"},
+            {"AlertName": "Dog out", "alertId": 4, "status": "Closed"},
+        ]}],
+    }]}
+    event_id, _ = store_inbound_event(
+        provider="poolbrain", event_type="alert.triggered", external_id="all-three-alerts",
+        payload=payload, payload_sha256="test-digest", max_attempts=5,
+    )
+    event = {"id": event_id, "external_id": "all-three-alerts", "payload": payload}
+    outage = (
+        PoolBrainRateLimited("600") if temporary_error == "rate_limit"
+        else RetryError("upstream unavailable")
+    )
+
+    def fail_lookup(_customer_id):
+        raise outage
+
+    monkeypatch.setenv("APP_ENV", "test")
+    config = AppConfig.from_environment()
+    for _ in range(2):
+        with pytest.raises(type(outage)):
+            workers._process_poolbrain_event(event, SimpleNamespace(customer=fail_lookup), config)
+    with transaction() as connection:
+        assert connection.execute(
+            text("SELECT count(*) FROM message_jobs WHERE inbound_event_id = :id"),
+            {"id": event_id},
+        ).scalar_one() == 3
+
+    fresh_customer = SimpleNamespace(customer=lambda _: {"Phone": phone, "Email": email})
+    workers._process_poolbrain_event(event, fresh_customer, config)
+    workers._process_poolbrain_event(event, fresh_customer, config)
+    with transaction() as connection:
+        rows = connection.execute(text("""
+            SELECT message_kind, destination_normalized FROM message_jobs
+            WHERE inbound_event_id = :id OR idempotency_key = 'completed-service:9051'
+        """), {"id": event_id}).all()
+    assert sorted(rows) == sorted([
+        ("completed_service_sms", phone),
+        ("water_level_low_sms", phone), ("water_level_low_email", email),
+        ("no_access_sms", phone), ("no_access_email", email),
+        ("dog_out_sms", phone), ("dog_out_email", email),
+    ])
 
 
 def test_review_campaign_is_suppressed_for_shared_email_across_customers() -> None:
