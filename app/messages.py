@@ -12,25 +12,14 @@ class RenderedMessage:
     html: str | None = None
 
 
-ACCESS_ALERT_TEXTS = {
-    "no_access_sms": (
-        "We couldn't access your pool during our visit. Please call (813) 442-1960 "
-        "to arrange access."
-    ),
-    "dog_out_sms": (
-        "Your dog was loose during our visit. Please secure your dog "
-        "before our next visit."
-    ),
-}
-
-ACCESS_ALERT_EMAILS = {
-    "no_access_email": (
+ACCESS_ALERT_COPY = {
+    "no_access": (
         "Pool service update: We couldn't access your pool",
         "Our technician couldn't access your pool during our most recent visit. "
         "Please call us at (813) 442-1960 so we can arrange access and confirm the next step "
         "for your service.",
     ),
-    "dog_out_email": (
+    "dog_out": (
         "Pool service update: Please secure your dog before our next visit",
         "Our technician found your dog loose during our most recent visit. "
         "For your dog's safety and our technician's, please keep your dog indoors or in a "
@@ -82,14 +71,15 @@ def render_message(
                 f"<p>{contact}</p><p>Tampa VIP Pool Services</p>"
             ),
         )
-    if template_key in ACCESS_ALERT_TEXTS:
-        notice = ACCESS_ALERT_TEXTS[template_key]
-        return RenderedMessage(text=f"Hi {customer_name}, {notice} Tampa VIP Pool Services")
-    if template_key in ACCESS_ALERT_EMAILS:
-        subject, notice = ACCESS_ALERT_EMAILS[template_key]
+    alert_kind, _, channel = template_key.rpartition("_")
+    if alert_kind in ACCESS_ALERT_COPY and channel in {"sms", "email"}:
+        subject, notice = ACCESS_ALERT_COPY[alert_kind]
+        text_body = f"Hi {customer_name},\n\n{notice}\n\nThank you,\nTampa VIP Pool Services"
+        if channel == "sms":
+            return RenderedMessage(text=text_body)
         return RenderedMessage(
             subject=subject,
-            text=f"Hi {customer_name},\n\n{notice}\n\nThank you,\nTampa VIP Pool Services",
+            text=text_body,
             html=(
                 f"<p>Hi {safe_name},</p><p>{escape(notice)}</p>"
                 "<p>Thank you,<br>Tampa VIP Pool Services</p>"
