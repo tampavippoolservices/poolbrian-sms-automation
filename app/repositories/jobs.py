@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import text
 
 from app.db import transaction
+from app.domain.poolbrain_alerts import POOLBRAIN_ALERT_SMS_TYPES
 
 
 def claim_message_jobs(
@@ -492,7 +493,7 @@ def record_provider_event(
                         "job_id": row["id"],
                     },
                 )
-            elif row["message_kind"] == "water_level_low_sms":
+            elif row["message_kind"] in POOLBRAIN_ALERT_SMS_TYPES:
                 connection.execute(
                     text(
                         """

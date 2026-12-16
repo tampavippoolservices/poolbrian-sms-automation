@@ -14,10 +14,18 @@ from app.db import transaction
 from app.domain.bounces import extract_permanent_bounce
 from app.domain.contact import InvalidContact, normalize_email, normalize_us_phone
 from app.domain.jobs import provider_status_rank, retry_delay
+from app.domain.poolbrain_alerts import (
+    POOLBRAIN_ALERT_EMAIL_KINDS,
+    POOLBRAIN_ALERT_SMS_TYPES,
+    POOLBRAIN_ALERT_TYPES,
+)
 from app.messages import render_message
 from app.repositories.backfill import campaigns_missing_contacts, update_campaign_contacts
 from app.repositories.bounces import known_recent_email_destinations, record_permanent_bounce
-from app.repositories.campaigns import create_completed_service_workflow, create_water_alert_jobs
+from app.repositories.campaigns import (
+    create_completed_service_workflow,
+    create_poolbrain_alert_jobs,
+)
 from app.repositories.events import (
     claim_inbound_events,
     complete_inbound_event,
@@ -649,8 +657,10 @@ def _process_poolbrain_event(
                     if not isinstance(alert, dict):
                         continue
                     name = str(alert.get("AlertName") or alert.get("type") or "")
-                    if name.replace(" ", "").casefold() != "waterlevellow":
+                    alert_definition = POOLBRAIN_ALERT_TYPES.get("".join(name.split()).casefold())
+                    if alert_definition is None:
                         continue
+                    alert_type, message_kind = alert_definition
                     status = str(alert.get("status") or "Open").casefold()
                     if status != "open":
                         continue
@@ -667,9 +677,11 @@ def _process_poolbrain_event(
                         if not customer:
                             raise ValueError(f"PoolBrain customer {customer_id} was not found")
                         customers[customer_id] = customer
-                    customer_name, phone, email = _water_alert_contacts(customers[customer_id])
-                    create_water_alert_jobs(
+                    customer_name, phone, email = _poolbrain_alert_contacts(customers[customer_id])
+                    create_poolbrain_alert_jobs(
                         alert_id=alert_id,
+                        alert_type=alert_type,
+                        message_kind=message_kind,
                         customer_id=customer_id,
                         source_job_id=_positive_int(source_job.get("JobID")),
                         customer_name=customer_name,
@@ -683,7 +695,7 @@ def _process_poolbrain_event(
                     )
 
 
-def _water_alert_contacts(customer: dict[str, Any]) -> tuple[str, str | None, str | None]:
+def _poolbrain_alert_contacts(customer: dict[str, Any]) -> tuple[str, str | None, str | None]:
     name, phone, email = _customer_contacts(customer)
     contacts = customer.get("Contacts")
     if isinstance(contacts, list) and (not phone or not email):
@@ -725,13 +737,13 @@ def _allowed_message_kinds(config: AppConfig) -> list[str]:
         kinds.extend(
             [
                 "completed_service_sms",
-                "water_level_low_sms",
+                *POOLBRAIN_ALERT_SMS_TYPES,
                 "admin_customer_reply_sms",
                 "admin_delivery_failure_sms",
             ]
         )
         if config.OUTLOOK_SEND_ENABLED:
-            kinds.append("water_level_low_email")
+            kinds.extend(POOLBRAIN_ALERT_EMAIL_KINDS)
     if within_local_hours(now, config.BUSINESS_TIMEZONE, 9, 19):
         kinds.extend(["initial_review_sms", "service_notice_sms"])
         if config.OUTLOOK_SEND_ENABLED:
@@ -771,7 +783,7 @@ def _update_source_outcome(
                 provider_message_id=provider_message_id,
                 error=error,
             )
-    elif kind == "water_level_low_sms":
+    elif kind in POOLBRAIN_ALERT_SMS_TYPES:
         alert_id = _positive_int(data.get("alert_id"))
         if alert_id:
             set_processed_alert_outcome(
@@ -779,6 +791,7 @@ def _update_source_outcome(
                 _positive_int(job.get("customer_id")),
                 _positive_int(data.get("source_job_id")),
                 status,
+                alert_type=POOLBRAIN_ALERT_SMS_TYPES[kind],
                 provider_message_id=provider_message_id,
                 error=error,
             )

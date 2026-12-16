@@ -217,9 +217,11 @@ def _insert_message_job(
     return int(row.id) if row else None
 
 
-def create_water_alert_jobs(
+def create_poolbrain_alert_jobs(
     *,
     alert_id: int,
+    alert_type: str,
+    message_kind: str,
     customer_id: int,
     source_job_id: int | None,
     customer_name: str,
@@ -236,7 +238,7 @@ def create_water_alert_jobs(
                 INSERT INTO processed_alerts (
                     alert_id, customer_id, job_id, alert_type, status
                 ) VALUES (
-                    :alert_id, :customer_id, :job_id, 'WaterLevelLow', :status
+                    :alert_id, :customer_id, :job_id, :alert_type, :status
                 )
                 ON CONFLICT (alert_id) DO NOTHING
                 RETURNING alert_id
@@ -244,6 +246,7 @@ def create_water_alert_jobs(
             ),
             {
                 "alert_id": alert_id,
+                "alert_type": alert_type,
                 "customer_id": customer_id,
                 "job_id": source_job_id,
                 "status": "queued" if phone_e164 or email_normalized else "no_eligible_contact",
@@ -257,7 +260,7 @@ def create_water_alert_jobs(
         ):
             if not destination:
                 continue
-            kind = f"water_level_low_{channel}"
+            kind = f"{message_kind}_{channel}"
             _insert_message_job(
                 connection,
                 idempotency_key=key,

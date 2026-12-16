@@ -35,7 +35,17 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.parametrize("legacy_envelope", [False, True])
-def test_signed_water_alert_queues_each_eligible_channel_once(monkeypatch, legacy_envelope) -> None:
+@pytest.mark.parametrize(
+    ("alert_name", "alert_type", "message_kind"),
+    [
+        ("Water Level Low", "WaterLevelLow", "water_level_low"),
+        ("No Access", "NoAccess", "no_access"),
+        ("Dog out", "DogOut", "dog_out"),
+    ],
+)
+def test_signed_alert_queues_each_eligible_channel_once(
+    monkeypatch, legacy_envelope, alert_name, alert_type, message_kind
+) -> None:
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("OUTLOOK_SEND_ENABLED", "true")
     secret = b"test-poolbrain-secret"
@@ -62,14 +72,14 @@ def test_signed_water_alert_queues_each_eligible_channel_once(monkeypatch, legac
             "AlertCategories": [{
                 "IssueReport": [
                     {"AlertName": "Repair Needed", "alertId": 300 + customer, "status": "Open"},
-                    {"AlertName": "Water Level Low", "alertId": 400 + customer, "status": "Closed"},
+                    {"AlertName": alert_name, "alertId": 400 + customer, "status": "Closed"},
                 ],
                 "CustomAlert": [
                     {"AlertName": name, "alertId": 500 + customer, "status": "Open"},
                 ],
             }],
         }
-        for customer, name in ((1, "Water Level Low"), (2, "WaterLevelLow"), (3, "Water Level Low"))
+        for customer, name in ((1, alert_name), (2, alert_type), (3, alert_name))
     ]
     for event_id in ("first-delivery", "second-delivery", "first-delivery"):
         body = json.dumps({
@@ -86,16 +96,17 @@ def test_signed_water_alert_queues_each_eligible_channel_once(monkeypatch, legac
     assert workers.process_inbound_events(config) == {"claimed": 2, "completed": 2, "failed": 0}
 
     with transaction() as connection:
-        assert connection.execute(text("SELECT count(*) FROM processed_alerts")).scalar_one() == 3
+        alerts = connection.execute(text("SELECT alert_type FROM processed_alerts")).scalars().all()
+        assert alerts == [alert_type] * 3
         queued = connection.execute(text("""
             SELECT customer_id, message_kind, destination_normalized
             FROM message_jobs ORDER BY customer_id, message_kind
         """)).all()
     assert queued == [
-        (1, "water_level_low_email", email),
-        (1, "water_level_low_sms", phone),
-        (2, "water_level_low_email", "primary@example.com"),
-        (3, "water_level_low_email", email),
+        (1, f"{message_kind}_email", email),
+        (1, f"{message_kind}_sms", phone),
+        (2, f"{message_kind}_email", "primary@example.com"),
+        (3, f"{message_kind}_email", email),
     ]
 
     sends = []
