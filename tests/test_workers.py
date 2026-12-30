@@ -113,10 +113,12 @@ def test_general_worker_excludes_website_leads(monkeypatch) -> None:
     disabled = SimpleNamespace(
         BUSINESS_TIMEZONE="America/New_York",
         OUTLOOK_SEND_ENABLED=False,
+        REVIEW_EMAIL_ENABLED=True,
     )
     enabled = SimpleNamespace(
         BUSINESS_TIMEZONE="America/New_York",
         OUTLOOK_SEND_ENABLED=True,
+        REVIEW_EMAIL_ENABLED=True,
     )
 
     disabled_kinds = workers._allowed_message_kinds(cast(AppConfig, disabled))
@@ -136,6 +138,18 @@ def test_general_worker_excludes_website_leads(monkeypatch) -> None:
     assert "admin_website_lead_sms" not in enabled_kinds
     assert "admin_website_lead_email" not in disabled_kinds
     assert "admin_website_lead_email" not in enabled_kinds
+
+
+def test_review_email_pause_preserves_service_messages(monkeypatch) -> None:
+    monkeypatch.setattr(workers, "within_local_hours", lambda *_args: True)
+    config = SimpleNamespace(
+        BUSINESS_TIMEZONE="America/New_York",
+        OUTLOOK_SEND_ENABLED=True,
+        REVIEW_EMAIL_ENABLED=False,
+    )
+    kinds = workers._allowed_message_kinds(cast(AppConfig, config))
+    assert {"completed_service_sms", "initial_review_sms", "water_level_low_email"} <= set(kinds)
+    assert {"next_day_review_email", "saturday_review_email"}.isdisjoint(kinds)
 
 
 def test_website_lead_worker_controls_sms_hours_and_email_flag(monkeypatch) -> None:

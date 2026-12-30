@@ -56,6 +56,7 @@ class AppConfig:
     OUTLOOK_SEND_ENABLED: bool
     OUTLOOK_BOUNCE_SYNC_ENABLED: bool
     POOLBRAIN_WEBSITE_LEAD_SYNC_ENABLED: bool
+    REVIEW_EMAIL_ENABLED: bool = False
 
     @classmethod
     def from_environment(cls) -> AppConfig:
@@ -83,6 +84,7 @@ class AppConfig:
             MESSAGE_LEASE_MINUTES=_integer("MESSAGE_LEASE_MINUTES", 10, 1, 120),
             GOOGLE_SYNC_ENABLED=_boolean("GOOGLE_SYNC_ENABLED"),
             OUTLOOK_SEND_ENABLED=_boolean("OUTLOOK_SEND_ENABLED"),
+            REVIEW_EMAIL_ENABLED=_boolean("REVIEW_EMAIL_ENABLED"),
             OUTLOOK_BOUNCE_SYNC_ENABLED=_boolean("OUTLOOK_BOUNCE_SYNC_ENABLED"),
             POOLBRAIN_WEBSITE_LEAD_SYNC_ENABLED=_boolean("POOLBRAIN_WEBSITE_LEAD_SYNC_ENABLED"),
         )

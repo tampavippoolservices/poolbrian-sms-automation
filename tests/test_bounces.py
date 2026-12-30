@@ -22,3 +22,28 @@ def test_does_not_suppress_temporary_or_ambiguous_bounce() -> None:
     assert (
         extract_permanent_bounce(ambiguous, {"customer@example.com", "other@example.com"}) is None
     )
+
+
+def test_sender_restrictions_do_not_suppress_customer() -> None:
+    recipient = "customer@example.com"
+    for diagnostic in (
+        "550 5.1.8 Access denied, bad outbound sender AS(42004)",
+        "This message couldn't be delivered because the sending email address was not",
+        "550 5.7.1 Access denied",
+        "550 5.2.2 Mailbox full",
+        "Delivery has failed to these recipients or groups",
+    ):
+        message = {
+            "subject": "Undeliverable: How was your recent pool service?",
+            "bodyPreview": f"{recipient} {diagnostic}",
+        }
+        assert extract_permanent_bounce(message, {recipient}) is None
+
+
+def test_recipient_not_found_is_permanent() -> None:
+    recipient = "customer@example.com"
+    message = {
+        "subject": "Undeliverable: pool service",
+        "bodyPreview": f"550 5.1.10 Recipient not found {recipient}",
+    }
+    assert extract_permanent_bounce(message, {recipient}) == recipient

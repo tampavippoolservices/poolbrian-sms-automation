@@ -855,7 +855,7 @@ def _allowed_message_kinds(config: AppConfig) -> list[str]:
             kinds.extend(POOLBRAIN_ALERT_EMAIL_KINDS)
     if within_local_hours(now, config.BUSINESS_TIMEZONE, 9, 19):
         kinds.extend(["initial_review_sms", "service_notice_sms"])
-        if config.OUTLOOK_SEND_ENABLED:
+        if config.OUTLOOK_SEND_ENABLED and config.REVIEW_EMAIL_ENABLED:
             kinds.extend(
                 [
                     "next_day_review_email",
