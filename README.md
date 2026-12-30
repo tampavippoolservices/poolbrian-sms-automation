@@ -95,6 +95,16 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 Never commit real credentials. `TOKEN_ENCRYPTION_KEY` must be the same on the web service and every
 worker; changing it without a token-rotation procedure makes stored OAuth credentials unreadable.
 
+## Email sending safety
+
+`OUTLOOK_SEND_ENABLED` is the master switch for automated Outlook email. Review-request
+email also requires `REVIEW_EMAIL_ENABLED=true` (default: false). SMS and ordinary
+service notifications are not controlled by the review-email flag. Keep review email
+paused until an approved campaign sending setup is available. Before resuming, review
+queued messages for stale or duplicate requests; do not replay failed batches blindly.
+Only recipient-specific permanent bounces suppress customer addresses; a sender
+restriction, policy rejection, or ambiguous non-delivery report does not.
+
 ## Quality checks
 
 ```bash
